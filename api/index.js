@@ -124,42 +124,59 @@ async function withRetry(label, fn) {
     throw new Error(`${label} -> ${lastErr.message}`);
 }
 
-function openAiProvider(name, keyName, base, model) {
+function openAiProvider(name, keyName, base, models) {
     return {
         name,
-        configured: () => !!env(keyName) && !!model(),
+        configured: () => !!env(keyName) && models().length > 0,
         async ask(prompt) {
             const baseUrl = base().replace(/\/$/, '');
-            const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
-            const j = await withRetry(name, () => fetchJson(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env(keyName)}` },
-                body: JSON.stringify({
-                    model: model(),
-                    messages: [
-                        { role: 'system', content: 'Return ONLY valid JSON. No markdown, no commentary.' },
-                        { role: 'user', content: prompt },
-                    ],
-                }),
-            }));
-            return parseAiJson(j.choices?.[0]?.message?.content || '');
+            const urls = baseUrl.endsWith('/chat/completions') ? [baseUrl]
+                : baseUrl.endsWith('/v1') ? [`${baseUrl}/chat/completions`]
+                : [`${baseUrl}/v1/chat/completions`, `${baseUrl}/chat/completions`];
+            const errors = [];
+            // Env model first, then known-good default: env models go stale
+            // (groq/compound-mini removed, OpenRouter free slug retired).
+            for (const model of models()) {
+                for (const url of urls) {
+                    try {
+                        const j = await withRetry(name, () => fetchJson(url, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env(keyName)}` },
+                            body: JSON.stringify({
+                                model,
+                                messages: [
+                                    { role: 'system', content: 'Return ONLY valid JSON. No markdown, no commentary.' },
+                                    { role: 'user', content: prompt },
+                                ],
+                            }),
+                        }));
+                        return parseAiJson(j.choices?.[0]?.message?.content || '');
+                    } catch (e) {
+                        errors.push(`${model} @ ${url.replace(/^https?:\/\//, '')}: ${e.message.slice(0, 160)}`);
+                        // Wrong path returns HTML/404: try next URL. Model errors: next model.
+                        if (!/<!doctype|404/.test(e.message)) throw new Error(`${name} -> ${errors.join(' | ')}`);
+                    }
+                }
+            }
+            throw new Error(`${name} -> ${errors.join(' | ')}`);
         },
     };
 }
+const modelList = (envName, fallback) => () => [...new Set([env(envName), fallback].filter(Boolean))];
 
 const AI_PROVIDERS = [
     openAiProvider('agentrouter', 'AGENTROUTER_API_KEY',
         () => env('AGENTROUTER_BASE_URL') || 'https://agentrouter.org/v1',
-        () => env('AGENTROUTER_MODEL')),
+        modelList('AGENTROUTER_MODEL', null)),
     openAiProvider('groq', 'GROQ_API_KEY',
         () => env('GROQ_BASE_URL') || 'https://api.groq.com/openai/v1',
-        () => env('GROQ_MODEL') || 'llama-3.3-70b-versatile'),
+        modelList('GROQ_MODEL', 'llama-3.3-70b-versatile')),
     openAiProvider('openrouter', 'OPENROUTER_API_KEY',
         () => 'https://openrouter.ai/api/v1',
-        () => env('OPENROUTER_MODEL') || 'openai/gpt-oss-120b:free'),
+        modelList('OPENROUTER_MODEL', 'openai/gpt-oss-120b:free')),
     openAiProvider('deepseek', 'DEEPSEEK_API_KEY',
         () => 'https://api.deepseek.com/v1',
-        () => env('DEEPSEEK_MODEL') || 'deepseek-chat'),
+        modelList('DEEPSEEK_MODEL', 'deepseek-chat')),
     {
         name: 'gemini',
         configured: () => !!env('GEMINI_API_KEY'),
