@@ -7,7 +7,8 @@ app.use(cors());
 app.use(express.json());
 
 const FD_BASE = 'https://api.football-data.org/v4';
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const env = name => (process.env[name] || '').trim();
 const PICKS_PATH = 'tessa/picks.json';
 const LEAGUES = ['PL', 'PD', 'SA', 'BL1', 'FL1', 'CL'];
 const OU_LINES = [1.5, 2.5, 3.5];
@@ -62,13 +63,14 @@ async function savePicks(picks) {
 // ---------- football-data.org (rate limit: 10 req/min, throttled) ----------
 let lastFdCall = 0;
 async function fd(path) {
+    if (!env('FOOTBALL_DATA_TOKEN')) throw new Error('FOOTBALL_DATA_TOKEN not set');
     const wait = 6500 - (Date.now() - lastFdCall);
     if (wait > 0) await sleep(wait);
     lastFdCall = Date.now();
     // football-data intermittently returns 400 "invalid token" on a valid key; retry with short backoff.
     let r;
     for (let attempt = 1; attempt <= 4; attempt++) {
-        r = await fetch(`${FD_BASE}${path}`, { headers: { 'x-auth-token': process.env.FOOTBALL_DATA_TOKEN.trim() } });
+        r = await fetch(`${FD_BASE}${path}`, { headers: { 'x-auth-token': env('FOOTBALL_DATA_TOKEN') }, signal: AbortSignal.timeout(20000) });
         if (r.status !== 400 && r.status !== 429) break;
         if (attempt < 4) {
             await sleep(1000 * attempt);
@@ -84,20 +86,114 @@ async function fd(path) {
 
 const iso = d => d.toISOString().slice(0, 10);
 
-// ---------- Gemini ----------
-async function askGemini(prompt) {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
-        body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
-        }),
-    });
-    if (!r.ok) throw new Error(`gemini -> ${r.status}: ${(await r.text()).slice(0, 200)}`);
-    const j = await r.json();
-    const text = j.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '';
-    return JSON.parse(text.replace(/```json|```/g, '').trim());
+// ---------- AI providers (fallback chain) ----------
+// AgentRouter -> Groq -> OpenRouter -> DeepSeek -> Gemini.
+// One provider 503/429 must never kill a sync run again.
+function parseAiJson(text) {
+    const clean = String(text || '').replace(/```json|```/g, '').trim();
+    try { return JSON.parse(clean); } catch (e) { /* fall through to extraction */ }
+    const start = clean.search(/[[{]/);
+    if (start < 0) throw new Error('AI returned no JSON');
+    const open = clean[start], close = open === '[' ? ']' : '}';
+    const end = clean.lastIndexOf(close);
+    if (end <= start) throw new Error('AI returned truncated JSON');
+    return JSON.parse(clean.slice(start, end + 1));
+}
+
+async function fetchJson(url, opts, timeoutMs = 45000) {
+    const r = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) {
+        const err = new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
+        err.status = r.status;
+        throw err;
+    }
+    return r.json();
+}
+
+// Retry transient failures (429/5xx/network/timeout) once with backoff.
+async function withRetry(label, fn) {
+    let lastErr;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try { return await fn(); } catch (e) {
+            lastErr = e;
+            const transient = !e.status || e.status === 408 || e.status === 429 || e.status >= 500;
+            if (!transient || attempt === 2) break;
+            await sleep(1500 * attempt);
+        }
+    }
+    throw new Error(`${label} -> ${lastErr.message}`);
+}
+
+function openAiProvider(name, keyName, base, model) {
+    return {
+        name,
+        configured: () => !!env(keyName) && !!model(),
+        async ask(prompt) {
+            const baseUrl = base().replace(/\/$/, '');
+            const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+            const j = await withRetry(name, () => fetchJson(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env(keyName)}` },
+                body: JSON.stringify({
+                    model: model(),
+                    messages: [
+                        { role: 'system', content: 'Return ONLY valid JSON. No markdown, no commentary.' },
+                        { role: 'user', content: prompt },
+                    ],
+                }),
+            }));
+            return parseAiJson(j.choices?.[0]?.message?.content || '');
+        },
+    };
+}
+
+const AI_PROVIDERS = [
+    openAiProvider('agentrouter', 'AGENTROUTER_API_KEY',
+        () => env('AGENTROUTER_BASE_URL') || 'https://agentrouter.org/v1',
+        () => env('AGENTROUTER_MODEL')),
+    openAiProvider('groq', 'GROQ_API_KEY',
+        () => env('GROQ_BASE_URL') || 'https://api.groq.com/openai/v1',
+        () => env('GROQ_MODEL') || 'llama-3.3-70b-versatile'),
+    openAiProvider('openrouter', 'OPENROUTER_API_KEY',
+        () => 'https://openrouter.ai/api/v1',
+        () => env('OPENROUTER_MODEL') || 'openai/gpt-oss-120b:free'),
+    openAiProvider('deepseek', 'DEEPSEEK_API_KEY',
+        () => 'https://api.deepseek.com/v1',
+        () => env('DEEPSEEK_MODEL') || 'deepseek-chat'),
+    {
+        name: 'gemini',
+        configured: () => !!env('GEMINI_API_KEY'),
+        async ask(prompt) {
+            const j = await withRetry('gemini', () => fetchJson(
+                `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env('GEMINI_API_KEY') },
+                    body: JSON.stringify({
+                        contents: [{ parts: [{ text: prompt }] }],
+                        generationConfig: { responseMimeType: 'application/json' },
+                    }),
+                }));
+            const text = j.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '';
+            return parseAiJson(text);
+        },
+    },
+];
+
+async function askAI(prompt) {
+    const errors = [];
+    for (const p of AI_PROVIDERS) {
+        if (!p.configured()) { errors.push(`${p.name}: not configured`); continue; }
+        try {
+            const data = await p.ask(prompt);
+            const list = Array.isArray(data) ? data : (data.matches || data.predictions || []);
+            if (!list.length) throw new Error(`${p.name} -> empty prediction list`);
+            return { data, provider: p.name, errors };
+        } catch (e) {
+            errors.push(e.message);
+            console.error('ai provider failed', e.message);
+        }
+    }
+    throw new Error(`all AI providers failed: ${errors.join(' | ')}`);
 }
 
 // Validate one graded line (Over/Under) or BTTS side. Returns null when unusable (no reasoning, bad side).
@@ -191,8 +287,9 @@ function summarizeTotals(bookmakers = []) {
 
 async function fetchLeagueOdds(code) {
     const key = ODDS_SPORT[code];
-    const url = `${ODDS_BASE}/sports/${key}/odds?apiKey=${encodeURIComponent(process.env.ODDS_API_KEY.trim())}&regions=uk&markets=totals&oddsFormat=decimal&dateFormat=iso`;
-    const r = await fetch(url, { cache: 'no-store' });
+    if (!env('ODDS_API_KEY')) throw new Error('ODDS_API_KEY not set');
+    const url = `${ODDS_BASE}/sports/${key}/odds?apiKey=${encodeURIComponent(env('ODDS_API_KEY'))}&regions=uk&markets=totals&oddsFormat=decimal&dateFormat=iso`;
+    const r = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
     const remaining = r.headers.get('x-requests-remaining');
     if (!r.ok) throw new Error(`odds ${key} -> ${r.status}: ${(await r.text()).slice(0, 150)}`);
     const events = await r.json();
@@ -228,6 +325,18 @@ function oddsLine(o) {
 }
 
 // ---------- routes ----------
+
+// GET /api/health - env presence booleans only, never values
+app.get('/api/health', (req, res) => {
+    const names = ['FOOTBALL_DATA_TOKEN', 'ODDS_API_KEY', 'BLOB_READ_WRITE_TOKEN',
+        'AGENTROUTER_API_KEY', 'AGENTROUTER_MODEL', 'GROQ_API_KEY', 'OPENROUTER_API_KEY',
+        'DEEPSEEK_API_KEY', 'GEMINI_API_KEY'];
+    res.json({
+        ok: true,
+        ai_providers: AI_PROVIDERS.map(p => ({ name: p.name, configured: p.configured() })),
+        env: Object.fromEntries(names.map(n => [n, !!env(n)])),
+    });
+});
 
 // GET /api/games - picks for the dashboard (pending + last 3 days resolved)
 app.get('/api/games', async (req, res) => {
@@ -360,7 +469,7 @@ Return ONLY a JSON array, one object per match, in order:
 
 ${table}`;
 
-        const ai = await askGemini(prompt);
+        const { data: ai, provider: aiProvider, errors: aiErrors } = await askAI(prompt);
         const aiList = Array.isArray(ai) ? ai : (ai.matches || ai.predictions || []);
 
         const picks = existing;
@@ -417,7 +526,7 @@ ${table}`;
         });
 
         await savePicks(picks);
-        res.json({ success: true, candidates: candidates.length, added, skipped_invalid, lines: OU_LINES, odds: { requests: oddsRequests, fetched: oddsFetched, matched: candOdds.filter(Boolean).length, notes: oddsNotes } });
+        res.json({ success: true, candidates: candidates.length, added, skipped_invalid, lines: OU_LINES, ai: { provider: aiProvider, fallback_errors: aiErrors }, odds: { requests: oddsRequests, fetched: oddsFetched, matched: candOdds.filter(Boolean).length, notes: oddsNotes } });
     } catch (err) {
         console.error('sync error', err);
         res.status(500).json({ error: err.message });
@@ -502,4 +611,5 @@ app.get('/api/stats', async (req, res) => {
     }
 });
 
+app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle };
 module.exports = app;
