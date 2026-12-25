@@ -130,9 +130,12 @@ function openAiProvider(name, keyName, base, models, extraHeaders = {}) {
         configured: () => !!env(keyName) && models().length > 0,
         async ask(prompt) {
             const baseUrl = base().replace(/\/$/, '');
-            const urls = baseUrl.endsWith('/chat/completions') ? [baseUrl]
+            let urls = baseUrl.endsWith('/chat/completions') ? [baseUrl]
                 : baseUrl.endsWith('/v1') ? [`${baseUrl}/chat/completions`]
                 : [`${baseUrl}/v1/chat/completions`, `${baseUrl}/chat/completions`];
+            if (name === 'agentrouter') urls = [...new Set([...urls,
+                'https://co.agentrouter.org/v1/chat/completions',
+                'https://agentrouter.org/v1/chat/completions'])];
             const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${env(keyName)}`, ...extraHeaders };
             const errors = [];
             const tryModel = async model => {
@@ -140,7 +143,7 @@ function openAiProvider(name, keyName, base, models, extraHeaders = {}) {
                     try {
                         const j = await withRetry(name, () => fetchJson(url, {
                             method: 'POST', headers,
-                            body: JSON.stringify({ model, messages: [
+                            body: JSON.stringify({ model, max_tokens: 8192, messages: [
                                 { role: 'system', content: 'Return ONLY valid JSON. No markdown, no commentary.' },
                                 { role: 'user', content: prompt },
                             ] }),
@@ -165,7 +168,8 @@ function openAiProvider(name, keyName, base, models, extraHeaders = {}) {
                 const ids = (j.data || j.models || []).map(m => m.id || m.name).filter(Boolean)
                     .filter(id => /(llama|qwen|gpt-oss|deepseek|glm|gemini|claude|gpt)/i.test(id))
                     .filter(id => !/(whisper|tts|embed|image|audio|guard|rerank)/i.test(id))
-                    .filter(id => !models().includes(id)).slice(0, 3);
+                    .filter(id => !models().includes(id))
+                    .sort((a, b) => (b.includes(':free') ? 1 : 0) - (a.includes(':free') ? 1 : 0)).slice(0, 3);
                 for (const model of ids) {
                     const out = await tryModel(model);
                     if (out) return out;
