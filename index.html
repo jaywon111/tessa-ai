@@ -111,9 +111,21 @@
                         </select>
                     </div>
                     <button onclick="toggleParlay()" class="touch flex items-center justify-center gap-2 text-sm font-medium text-blue-600 bg-blue-50 px-4 py-2.5 rounded-lg w-full md:w-auto">
-                        <i data-lucide="ticket" class="w-4 h-4"></i> Parlay Builder (<span id="parlay-count">0</span>)
+                        <i data-lucide="ticket" class="w-4 h-4"></i> Accumulator (<span id="parlay-count">0</span>)
                     </button>
                 </div>
+
+                <div class="bg-amber-50 border border-amber-200 text-amber-800 text-xs md:text-sm rounded-xl px-4 py-3 mb-4">
+                    <strong>Test project, not betting advice.</strong> One best pick per game. Model probability is an uncalibrated estimate; fair odds = 1 / probability. Edge is shown only where real book odds exist for that line.
+                </div>
+                <section class="bg-slate-900 text-white rounded-xl shadow-sm p-4 md:p-6 mb-5 md:mb-6">
+                    <div class="flex items-center justify-between gap-3 mb-3">
+                        <h3 class="font-bold text-lg flex items-center gap-2"><i data-lucide="flame" class="w-5 h-5 text-orange-400"></i> Top Picks</h3>
+                        <span class="text-xs text-slate-400">ranked by edge / value score</span>
+                    </div>
+                    <div id="top-picks" class="space-y-2"><p class="text-sm text-slate-400">Loading best picks...</p></div>
+                    <p id="pass-note" class="text-xs text-slate-400 mt-3"></p>
+                </section>
 
                 <!-- Games Grid -->
                 <div id="games-container" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-6">
@@ -156,7 +168,19 @@
                     </div>
                 </div>
                 <div class="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-slate-100 mb-6 md:mb-8">
-                    <h3 class="font-semibold mb-4 text-slate-700">Accuracy by Line</h3>
+                    <h3 class="font-semibold mb-1 text-slate-700">Best-Pick Mode (one pick per game, history recomputed)</h3>
+                    <p class="text-xs text-slate-500 mb-4">Book ROI: flat 1 unit, only picks with a real stored book price. Fair-odds ROI is a proxy settled at 1/model probability, not real money.</p>
+                    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-6" id="bestpick-stats"></div>
+                    <h4 class="font-semibold mt-6 mb-3 text-slate-700">Calibration (predicted vs actual)</h4>
+                    <div class="overflow-x-auto"><table class="w-full text-sm text-left">
+                        <thead class="text-xs text-slate-500 uppercase bg-slate-50"><tr>
+                            <th class="px-4 py-2">Confidence</th><th class="px-4 py-2">Picks</th>
+                            <th class="px-4 py-2">Predicted</th><th class="px-4 py-2">Actual</th>
+                        </tr></thead><tbody id="calibration-body"></tbody>
+                    </table></div>
+                </div>
+                <div class="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-slate-100 mb-6 md:mb-8">
+                    <h3 class="font-semibold mb-4 text-slate-700">Accuracy by Line (all lines, context only)</h3>
                     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 md:gap-6" id="line-stats"></div>
                 </div>
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-6">
@@ -216,10 +240,10 @@
         </div>
     </main>
 
-    <!-- Parlay Builder Sidebar -->
+    <!-- Accumulator Sidebar -->
     <div id="parlay-sidebar" class="fixed inset-y-0 right-0 w-full sm:w-96 max-w-full bg-white shadow-2xl transform translate-x-full transition-transform duration-300 z-50 flex flex-col border-l border-slate-200">
         <div class="p-4 md:p-6 border-b border-slate-200 flex justify-between items-center bg-slate-50">
-            <h3 class="font-bold text-lg flex items-center gap-2"><i data-lucide="ticket" class="text-blue-600"></i> Parlay Builder</h3>
+            <h3 class="font-bold text-lg flex items-center gap-2"><i data-lucide="ticket" class="text-blue-600"></i> Accumulator</h3>
             <div class="flex items-center gap-1">
                 <button id="parlay-clear-btn" onclick="clearParlay()" class="touch hidden px-3 py-2 text-sm font-medium text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg flex items-center gap-1.5 transition"><i data-lucide="trash-2" class="w-4 h-4"></i> Clear all</button>
                 <button onclick="toggleParlay()" class="touch w-11 h-11 -mr-2 flex items-center justify-center text-slate-400 hover:text-slate-600" aria-label="Close parlay"><i data-lucide="x"></i></button>
@@ -227,17 +251,26 @@
         </div>
         <div class="flex-1 overflow-y-auto p-4 space-y-3" id="parlay-items">
             <!-- Items added by JS -->
-            <div class="text-center text-slate-400 mt-10 text-sm">No games added to parlay yet.</div>
+            <div class="text-center text-slate-400 mt-10 text-sm">No best picks added yet.</div>
         </div>
         <div class="p-4 md:p-6 pb-6 border-t border-slate-200 bg-slate-50">
             <div class="flex justify-between mb-2 text-sm">
                 <span class="text-slate-500">Selections:</span>
                 <span class="font-bold text-slate-800" id="parlay-total-picks">0</span>
             </div>
-            <div class="flex justify-between mb-4 text-sm">
-                <span class="text-slate-500">Combined Odds:</span>
+            <div class="flex justify-between mb-2 text-sm">
+                <span class="text-slate-500">Combined probability:</span>
+                <span class="font-bold text-slate-800" id="parlay-total-prob">-</span>
+            </div>
+            <div class="flex justify-between mb-2 text-sm">
+                <span class="text-slate-500">Combined fair odds:</span>
                 <span class="font-bold text-blue-600 text-lg" id="parlay-total-odds">0.00</span>
             </div>
+            <div class="flex justify-between mb-3 text-sm">
+                <span class="text-slate-500">Combined book odds:</span>
+                <span class="font-bold text-slate-800" id="parlay-book-odds">-</span>
+            </div>
+            <p class="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-4">Warning: accumulators multiply risk. Combined probability assumes picks are independent and model probabilities are accurate, which they often are not. Test project, not betting advice.</p>
             <textarea id="parlay-summary" class="w-full text-xs text-slate-500 bg-white border border-slate-200 rounded p-2 mb-4 h-24" readonly></textarea>
             <button onclick="copyParlay()" class="touch w-full py-3 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-medium flex items-center justify-center gap-2 transition">
                 <i data-lucide="copy" class="w-4 h-4"></i> Copy Summary
@@ -270,6 +303,7 @@
 
         // State
         let games = [];
+        let bestPicks = [];
         let parlay = [];
         try { parlay = JSON.parse(localStorage.getItem('tessa_parlay') || '[]'); } catch (e) { parlay = []; }
         function saveParlay() { try { localStorage.setItem('tessa_parlay', JSON.stringify(parlay)); } catch (e) {} }
@@ -335,6 +369,8 @@
                 const res = await fetch(`${API_BASE}/games`);
                 const data = await res.json();
                 games = data.games || [];
+                bestPicks = data.best_picks || games.filter(g => g.is_best && g.verdict === 'pick')
+                    .sort((a, b) => (b.value_score ?? -999) - (a.value_score ?? -999));
                 renderGames();
             } catch (err) {
                 showToast('Failed to load games', 'error');
@@ -388,19 +424,17 @@
             const matchSport = m => sportFilter === 'all' ||
                 (sportFilter === 'football' && m.sport.startsWith('soccer')) ||
                 m.sport === sportFilter;
+            // Best-pick mode: filters judge the one best pick per fixture.
             return buildGroups(games)
                 .filter(g => matchSport(g.meta))
-                .map(g => ({
-                    ...g,
-                    picks: g.picks.filter(p => {
-                        const matchConf = confFilter === 'all' ||
-                            (p.confidence && p.confidence.toLowerCase() === confFilter);
-                        const matchLine = lineFilter === 'all' ||
-                            (p.market !== 'BTTS' && String(p.line ?? 2.5) === lineFilter);
-                        return matchConf && matchLine;
-                    })
-                }))
-                .filter(g => g.picks.length > 0);
+                .filter(g => {
+                    const best = g.picks.find(p => p.is_best) || g.picks[0];
+                    const matchConf = confFilter === 'all' ||
+                        (best.confidence && best.confidence.toLowerCase() === confFilter);
+                    const matchLine = lineFilter === 'all' ||
+                        (best.market !== 'BTTS' && String(best.line ?? 2.5) === lineFilter);
+                    return matchConf && matchLine;
+                });
         }
 
         // Drop parlay selections whose game has concluded (kickoff passed, or pick graded won/lost)
@@ -410,12 +444,59 @@
         }
         function pruneConcludedParlay() {
             const before = parlay.length;
-            parlay = parlay.filter(item => !isConcludedParlayItem(item));
+            const seenFix = new Set();
+            parlay = parlay.filter(item => {
+                if (isConcludedParlayItem(item) || item.verdict === 'pass') return false;
+                const k = String(item.api_id ?? item.id);
+                if (seenFix.has(k)) return false;
+                seenFix.add(k);
+                return true;
+            });
             if (parlay.length !== before) {
                 saveParlay();
                 document.getElementById('parlay-count').textContent = parlay.length;
                 if (isParlayOpen) updateParlayUI();
             }
+        }
+
+        function tierBadge(p) {
+            const t = p.pick_tier || p.confidence || 'pass';
+            const cls = { elite: 'bg-emerald-600 text-white', strong: 'bg-emerald-100 text-emerald-700',
+                lean: 'bg-amber-100 text-amber-700', pass: 'bg-slate-200 text-slate-600' }[t] || 'bg-slate-100 text-slate-600';
+            return `<span class="text-xs px-2 py-1 rounded-full font-bold ${cls}">${t.toUpperCase()}</span>`;
+        }
+        function edgeText(p) {
+            if (p.book_odds) return `Book ${Number(p.book_odds).toFixed(2)} · edge ${p.edge_pct >= 0 ? '+' : ''}${p.edge_pct}%`;
+            return 'No book odds for this line';
+        }
+        function renderTopPicks() {
+            const box = document.getElementById('top-picks');
+            if (!box) return;
+            const upcoming = bestPicks.filter(p => !isKickedOff(p.game_time));
+            const passes = buildGroups(games).filter(g =>
+                g.picks.some(p => p.is_best && p.verdict === 'pass' && p.result === 'pending')).length;
+            document.getElementById('pass-note').textContent = passes
+                ? `${passes} fixture(s) are PASS: no line cleared the edge/confidence bar, so no pick is recommended there.` : '';
+            if (!upcoming.length) {
+                box.innerHTML = '<p class="text-sm text-slate-400">No best picks clear the bar right now. Passing is a valid result.</p>';
+                return;
+            }
+            box.innerHTML = upcoming.slice(0, 5).map((p, i) => {
+                const pid = p.id;
+                const inAcc = parlay.some(x => x.id === pid);
+                return `<div class="flex items-center gap-3 bg-slate-800 rounded-lg px-3 py-3">
+                    <span class="font-black text-orange-400 text-lg w-6 text-center">${i + 1}</span>
+                    <div class="flex-1 min-w-0">
+                        <p class="text-sm font-semibold truncate">${p.home_team} vs ${p.away_team}</p>
+                        <p class="text-xs text-slate-400">${formatWAT(p.game_time)} · model ${p.model_probability ?? p.confidence_score}% · fair ${p.fair_odds ?? '-'} · ${edgeText(p)}</p>
+                    </div>
+                    <div class="text-right shrink-0">
+                        <p class="font-bold text-blue-300">${pickLabel(p)}</p>
+                        ${tierBadge(p)}
+                    </div>
+                    <button onclick="toggleParlayPick('${pid}')" class="touch shrink-0 px-3 py-2 rounded-lg text-xs font-bold ${inAcc ? 'bg-red-500 text-white' : 'bg-blue-600 text-white'}">${inAcc ? 'Remove' : 'Add'}</button>
+                </div>`;
+            }).join('');
         }
 
         function renderGames() {
@@ -446,6 +527,7 @@
             document.getElementById('settled-count').textContent = settled.length;
             settled.forEach(g => settledContainer.appendChild(createGameCard(g, 'settled')));
 
+            renderTopPicks();
             if (live.length === 0) {
                 emptyState.classList.remove('hidden');
             } else {
@@ -485,10 +567,11 @@
                 ? `<span class="bg-gray-100 text-gray-600 text-xs px-2 py-1 rounded font-medium border border-gray-200">Concluded</span>`
                 : `<span class="bg-blue-50 text-blue-600 text-xs px-2 py-1 rounded font-medium border border-blue-100">Upcoming</span>`;
 
-            // Which line is open inside this card (default: first line shown)
+            // Best-pick mode: card opens on the one best pick; other lines are rejected context.
             const sKey = `${scope}:${g.gid}`;
             let selKey = selection[sKey];
-            if (!g.picks.some(p => pickKey(p) === selKey)) selKey = pickKey(g.picks[0]);
+            const bestPick = g.picks.find(p => p.is_best) || g.picks[0];
+            if (!g.picks.some(p => pickKey(p) === selKey)) selKey = pickKey(bestPick);
             selection[sKey] = selKey;
             const sel = g.picks.find(p => pickKey(p) === selKey);
 
@@ -529,11 +612,12 @@
 
             const pid = pickId(g, sel);
             const inParlay = parlay.some(p => p.id === pid);
-            const canAdd = !isSettledPick(sel) && !kicked;
+            const isBestSel = sel.is_best && sel.verdict === 'pick';
+            const canAdd = !isSettledPick(sel) && !kicked && isBestSel;
             const parlayBtn = canAdd ? `
                         <button onclick="toggleParlayPick('${pid}')"
                                 class="touch w-full py-2.5 rounded-lg text-sm font-medium transition ${inParlay ? 'bg-red-50 text-red-600 border border-red-200 hover:bg-red-100' : 'bg-slate-900 text-white hover:bg-slate-800'}">
-                            ${inParlay ? 'Remove from Parlay' : 'Add to Parlay'}
+                            ${inParlay ? 'Remove from accumulator' : 'Add best pick to accumulator'}
                         </button>` : '';
 
             div.innerHTML = `
@@ -550,20 +634,32 @@
                         <span class="shrink-0">${time}</span>
                     </div>
                 </div>
-                <div class="px-4 pb-3 flex flex-wrap gap-2">${chips}</div>
+                <details class="px-4 pb-3">
+                    <summary class="touch cursor-pointer text-xs font-semibold text-slate-500 py-2">Other lines (rejected, context only)</summary>
+                    <div class="flex flex-wrap gap-2 pt-1">${chips}</div>
+                </details>
                 <div class="p-4 bg-slate-50 border-t border-slate-100 space-y-3">
                     <div class="flex items-center justify-between gap-2 flex-wrap">
-                        <span class="font-bold text-xl break-words">${pickLabel(sel)}</span>
-                        <span class="text-xs px-2 py-1 rounded-full font-semibold ${tierCls}">${tier.toUpperCase()}</span>
+                        <span class="font-bold text-xl break-words">${sel.verdict === 'pass' && sel.is_best ? 'PASS' : pickLabel(sel)}</span>
+                        ${tierBadge(sel)}
                     </div>
+                    ${sel.is_best ? `<p class="text-xs font-semibold ${sel.verdict === 'pass' ? 'text-slate-500' : 'text-emerald-600'}">${sel.verdict === 'pass' ? 'No line cleared the bar. Best candidate shown for context, not a pick.' : 'Best pick for this game. Other lines rejected below.'}</p>` : '<p class="text-xs font-semibold text-slate-500">Rejected line, context only. Not the pick for this game.</p>'}
                     <div class="grid grid-cols-2 gap-3">
                         <div>
-                            <p class="text-xs text-slate-500 mb-0.5">Confidence</p>
-                            <p class="font-semibold text-slate-800">${confPct}</p>
+                            <p class="text-xs text-slate-500 mb-0.5">Model probability</p>
+                            <p class="font-semibold text-slate-800">${sel.model_probability != null ? sel.model_probability + '%' : confPct}</p>
                         </div>
                         <div>
-                            <p class="text-xs text-slate-500 mb-0.5">${sel.market === 'BTTS' ? 'Expected Goals' : 'AI Projection'}</p>
-                            <p class="font-semibold text-indigo-600">${sel.projected ?? 'n/a'}</p>
+                            <p class="text-xs text-slate-500 mb-0.5">Fair odds (1/p)</p>
+                            <p class="font-semibold text-indigo-600">${sel.fair_odds ?? 'n/a'}</p>
+                        </div>
+                        <div>
+                            <p class="text-xs text-slate-500 mb-0.5">Book odds</p>
+                            <p class="font-semibold text-slate-800">${sel.book_odds ? Number(sel.book_odds).toFixed(2) : 'No book odds'}</p>
+                        </div>
+                        <div>
+                            <p class="text-xs text-slate-500 mb-0.5">Edge vs book</p>
+                            <p class="font-semibold ${sel.edge_pct == null ? 'text-slate-500' : sel.edge_pct >= 0 ? 'text-emerald-600' : 'text-red-600'}">${sel.edge_pct == null ? 'n/a, no book odds' : (sel.edge_pct >= 0 ? '+' : '') + sel.edge_pct + '%'}</p>
                         </div>
                     </div>
                     <p class="text-sm text-slate-600 bg-white p-3 rounded-lg italic border border-slate-100 break-words">
@@ -648,6 +744,12 @@
             if (index > -1) {
                 parlay.splice(index, 1);
             } else {
+                if (game.verdict === 'pass' || (game.is_best === false)) {
+                    showToast('Only the best pick per game can enter the accumulator.', 'info');
+                    return;
+                }
+                // One selection per fixture, always.
+                parlay = parlay.filter(p => String(p.api_id) !== String(game.api_id));
                 parlay.push(game);
             }
             saveParlay();
@@ -672,53 +774,50 @@
             document.getElementById('parlay-clear-btn').classList.toggle('hidden', parlay.length === 0);
 
             if (parlay.length === 0) {
-                container.innerHTML = '<div class="text-center text-slate-400 mt-10 text-sm">No games added to parlay yet.</div>';
+                container.innerHTML = '<div class="text-center text-slate-400 mt-10 text-sm">No best picks added yet.</div>';
                 document.getElementById('parlay-total-odds').textContent = '0.00';
+                document.getElementById('parlay-total-prob').textContent = '-';
+                document.getElementById('parlay-book-odds').textContent = '-';
                 document.getElementById('parlay-summary').value = '';
                 document.getElementById('parlay-total-picks').textContent = '0';
                 return;
             }
 
             container.innerHTML = '';
-            let totalOdds = 1;
-            let summaryText = "Tessa AI Parlay:\n";
+            let combinedProb = 1, fairOdds = 1, bookOdds = 1, allBook = true;
+            let summaryText = "Tessa best-pick accumulator (test, not betting advice):\n";
 
             parlay.forEach(game => {
-                // Mock odds extraction from raw data if needed, or default standard vig
-                let pickOdds = 1.91; // Standard -110 American odds in decimal
-                try {
-                    if (game.odds_data) {
-                        const oddsData = JSON.parse(game.odds_data);
-                        const overOutcome = oddsData.outcomes.find(o => o.name === 'Over');
-                        const underOutcome = oddsData.outcomes.find(o => o.name === 'Under');
-                        if (game.market !== 'BTTS' && game.pick === 'Over' && overOutcome) pickOdds = overOutcome.price;
-                        if (game.market !== 'BTTS' && game.pick === 'Under' && underOutcome) pickOdds = underOutcome.price;
-                    }
-                } catch(e) {}
-
-                totalOdds *= pickOdds;
-                summaryText += `• ${game.home_team} vs ${game.away_team} - ${pickLabel(game)} @ ${pickOdds.toFixed(2)}\n`;
+                const prob = (game.model_probability ?? game.confidence_score ?? 0) / 100;
+                const fair = game.fair_odds || (prob ? 1 / prob : 0);
+                combinedProb *= prob;
+                fairOdds *= fair;
+                if (game.book_odds) bookOdds *= game.book_odds; else allBook = false;
+                summaryText += `• ${game.home_team} vs ${game.away_team} - ${pickLabel(game)} model ${game.model_probability ?? game.confidence_score}% fair ${fair.toFixed(2)}${game.book_odds ? ' book ' + Number(game.book_odds).toFixed(2) : ' (no book odds)'}\n`;
 
                 const el = document.createElement('div');
                 el.className = 'bg-white p-3 rounded-lg border border-slate-200 shadow-sm relative';
                 el.innerHTML = `
-                    <button onclick='toggleParlayItem(${JSON.stringify(game).replace(/'/g, "&apos;")})' class="absolute top-2 right-2 text-slate-400 hover:text-red-500"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
-                    <p class="text-xs font-semibold text-slate-700">${game.home_team}</p>
+                    <button onclick="toggleParlayPick('${game.id}')" class="absolute top-2 right-2 text-slate-400 hover:text-red-500"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                    <p class="text-xs font-semibold text-slate-700 pr-6">${game.home_team}</p>
                     <p class="text-xs text-slate-500 mb-2">vs ${game.away_team}</p>
                     <div class="flex justify-between items-center text-sm">
                         <span class="font-bold text-blue-600">${pickLabel(game)}</span>
-                        <span class="text-slate-600 font-medium">@ ${pickOdds.toFixed(2)}</span>
+                        <span class="text-slate-600 font-medium">${game.model_probability ?? game.confidence_score}% · fair ${fair.toFixed(2)}</span>
                     </div>
+                    <p class="text-xs text-slate-400 mt-1">${edgeText(game)}</p>
                 `;
                 container.appendChild(el);
             });
 
-            summaryText += `\nCombined Odds: ${totalOdds.toFixed(2)}`;
-            
+            summaryText += `\nCombined probability: ${(combinedProb * 100).toFixed(1)}% (assumes independence)\nCombined fair odds: ${fairOdds.toFixed(2)}\nCombined book odds: ${allBook ? bookOdds.toFixed(2) : 'incomplete, some picks have no book odds'}\nWarning: accumulators multiply risk. Test project, not betting advice.`;
+
             document.getElementById('parlay-total-picks').textContent = parlay.length;
-            document.getElementById('parlay-total-odds').textContent = totalOdds.toFixed(2);
+            document.getElementById('parlay-total-prob').textContent = `${(combinedProb * 100).toFixed(1)}%`;
+            document.getElementById('parlay-total-odds').textContent = fairOdds.toFixed(2);
+            document.getElementById('parlay-book-odds').textContent = allBook ? bookOdds.toFixed(2) : 'incomplete';
             document.getElementById('parlay-summary').value = summaryText;
-            
+
             lucide.createIcons({ root: container });
         }
 
@@ -747,6 +846,23 @@
             document.getElementById('stat-winrate').textContent = stats.totalResolved > 0 ? `${Math.round((stats.wins / stats.totalResolved) * 100)}%` : '0%';
             document.getElementById('stat-record').textContent = `${stats.wins}-${stats.losses}`;
             document.getElementById('stat-streak').textContent = `${stats.streak > 0 ? 'W'+stats.streak : (stats.streak < 0 ? 'L'+Math.abs(stats.streak) : '0')}`;
+
+            const bp = stats.bestPick;
+            const bpBox = document.getElementById('bestpick-stats');
+            if (bpBox && bp) {
+                const cell = (label, val, sub) => `<div class="rounded-lg border border-slate-100 p-4"><p class="text-sm text-slate-500 font-medium mb-1">${label}</p><h3 class="text-2xl font-bold text-blue-600">${val}</h3><p class="text-sm text-slate-500">${sub}</p></div>`;
+                bpBox.innerHTML =
+                    cell('Best-pick record', `${bp.wins}-${bp.losses}`, `${bp.win_rate_pct ?? '-'}% win rate, ${bp.passes} passes`) +
+                    cell('Book ROI (flat 1u)', bp.book_roi_pct == null ? '-' : `${bp.book_roi_pct >= 0 ? '+' : ''}${bp.book_roi_pct}%`, `${bp.book_n} picks with real book odds`) +
+                    cell('Fair-odds ROI proxy', bp.fair_roi_proxy_pct == null ? '-' : `${bp.fair_roi_proxy_pct >= 0 ? '+' : ''}${bp.fair_roi_proxy_pct}%`, `${bp.fair_n} picks, proxy not real money`) +
+                    cell('Passes', bp.passes, 'fixtures with no pick');
+            }
+            const calBody = document.getElementById('calibration-body');
+            if (calBody && stats.calibration) {
+                calBody.innerHTML = stats.calibration.map(b => `<tr class="border-b border-slate-100 last:border-0">
+                    <td class="px-4 py-2 font-medium">${b.range}%</td><td class="px-4 py-2">${b.n}</td>
+                    <td class="px-4 py-2">${b.predicted_pct ?? '-'}%</td><td class="px-4 py-2 font-semibold">${b.actual_pct ?? '-'}%</td></tr>`).join('');
+            }
 
             // Per-line accuracy (1.5 / 2.5 / 3.5), overall stats above stay unchanged.
             const ls = document.getElementById('line-stats');
@@ -926,9 +1042,9 @@
             const container = document.getElementById('digest-content');
             let content = ``;
             
-            const predicted = games.filter(g => g.projected && g.result === 'pending');
-            const highConf = predicted.filter(g => g.confidence === 'high');
-            const others = predicted.filter(g => g.confidence !== 'high');
+            const predicted = bestPicks.filter(g => !isKickedOff(g.game_time));
+            const highConf = predicted.filter(g => g.pick_tier === 'elite' || g.pick_tier === 'strong');
+            const others = predicted.filter(g => g.pick_tier === 'lean');
 
             if(predicted.length === 0) {
                 container.innerHTML = `<p class="text-slate-500 italic">No pending predictions available for today.</p>`;
@@ -936,13 +1052,13 @@
             }
 
             if(highConf.length > 0) {
-                content += `<h3 class="text-xl font-bold text-emerald-600 mb-4 flex items-center gap-2"><i data-lucide="flame"></i> High Confidence Picks</h3><div class="space-y-4 mb-8">`;
+                content += `<h3 class="text-xl font-bold text-emerald-600 mb-4 flex items-center gap-2"><i data-lucide="flame"></i> Top Best Picks</h3><div class="space-y-4 mb-8">`;
                 content += buildDigestGroup(highConf);
                 content += `</div>`;
             }
 
             if(others.length > 0) {
-                content += `<h3 class="text-xl font-bold text-slate-700 mb-4 flex items-center gap-2"><i data-lucide="list"></i> Standard Picks</h3><div class="space-y-4">`;
+                content += `<h3 class="text-xl font-bold text-slate-700 mb-4 flex items-center gap-2"><i data-lucide="list"></i> Lean Best Picks</h3><div class="space-y-4">`;
                 content += buildDigestGroup(others);
                 content += `</div>`;
             }
@@ -985,14 +1101,15 @@
                         <span class="font-bold text-slate-800">${g.home_team} vs ${g.away_team}</span>
                         <span class="text-sm font-bold text-blue-600">${pickLabel(g)}</span>
                     </div>
+                    <p class="text-xs text-slate-500 mb-1">Model ${g.model_probability ?? g.confidence_score}% · fair ${g.fair_odds ?? '-'} · ${edgeText(g)}</p>
                     <p class="text-sm text-slate-600 italic">"${g.reasoning ? g.reasoning[0] : 'Statistical projection.'}"</p>
                 </div>
             `;
         }
 
         function exportMarkdown() {
-            const predicted = games.filter(g => g.projected && g.result === 'pending');
-            let md = `# Tessa AI Daily Digest - ${new Date().toLocaleDateString()}\n\n`;
+            const predicted = bestPicks.filter(g => !isKickedOff(g.game_time));
+            let md = `# Tessa Best Picks - ${new Date().toLocaleDateString()}\n\nTest project, not betting advice. One best pick per game.\n\n`;
             
             const mdGroup = (list) => {
                 const byKey = {};
@@ -1004,11 +1121,11 @@
                     `- **${m}**\n` + rows.map(g => `  - ${pickLabel(g)} (Projected: ${g.projected ?? 'n/a'}) — *${g.reasoning ? g.reasoning[0] : 'N/A'}*`).join('\n')
                 ).join('\n') + '\n';
             };
-            md += `## High Confidence Picks\n`;
-            md += mdGroup(predicted.filter(g => g.confidence === 'high'));
+            md += `## Top Best Picks\n`;
+            md += mdGroup(predicted.filter(g => g.pick_tier === 'elite' || g.pick_tier === 'strong'));
 
-            md += `\n## Standard Picks\n`;
-            md += mdGroup(predicted.filter(g => g.confidence !== 'high'));
+            md += `\n## Lean Best Picks\n`;
+            md += mdGroup(predicted.filter(g => g.pick_tier === 'lean'));
 
             navigator.clipboard.writeText(md).then(() => {
                 showToast('Markdown copied to clipboard!', 'success');

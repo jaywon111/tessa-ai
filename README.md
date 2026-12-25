@@ -8,9 +8,10 @@ https://tessa-aii.vercel.app
 
 ## What it does
 
-- Predictions view: today's slate with projected totals, confidence (high/medium/low) and reasoning
-- Daily Digest: a shareable predictions ticket, one card per match with all its picks grouped (Over 1.5, Under 3.5...), plus Copy Markdown export
-- Accuracy view: overall win rate, W-L record and streak, accuracy by line (O/U 1.5 / 2.5 / 3.5), win rate by confidence, and a foldable Recent Results section where picks from the same match are grouped in one card
+- Best-pick mode: one pick per game, chosen by value score. Model probability, fair odds (1/p), and edge vs real book odds where that exact line has them; otherwise labelled no book odds. Weak fixtures are PASS. Other lines are rejected context, collapsed.
+- Top Picks: daily ranking by edge/value score with elite/strong/lean tiers. Accumulator takes best picks only, one per game, with combined probability and risk warning.
+- Daily Digest: best picks only, ranked, plus Copy Markdown export
+- Accuracy view: best-pick record, flat-1u book ROI (real stored prices only), fair-odds ROI proxy, calibration (predicted vs actual), plus all-lines accuracy for context
 - Results grading: pending games get graded as matches finish, manually or on the sync schedule
 
 ## Run locally

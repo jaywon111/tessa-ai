@@ -40,6 +40,79 @@ function pickLabel(p) {
     return `${p.pick} ${p.line ?? DEFAULT_LINE}`;
 }
 
+
+// ---------- best-pick mode ----------
+// One pick per fixture. Model probability = confidence_score. Where book odds
+// exist for that exact line/side, edge is real: model prob shrunk halfway to
+// the no-vig market prob (raw AI confidence is overconfident), compared with
+// best available price. Where no book odds exist (most 1.5/3.5/BTTS), edge is
+// null and we only show fair odds (1/p) - never invent a book price.
+const r2 = n => Math.round(n * 100) / 100;
+function enrichPick(p) {
+    const conf = p.confidence_score != null ? p.confidence_score : null;
+    const prob = conf != null ? conf / 100 : null;
+    let bookOdds = null, marketProb = null;
+    if (p.market !== 'BTTS' && p.odds?.totals) {
+        const t = p.odds.totals[String(p.line ?? DEFAULT_LINE)];
+        if (t) {
+            bookOdds = p.pick === 'Over' ? t.best_over : t.best_under;
+            const imp = p.pick === 'Over' ? t.implied_over_pct : t.implied_under_pct;
+            if (imp != null) marketProb = imp / 100;
+        }
+    }
+    let adjProb = null, edgePct = null, evPct = null, score = -Infinity;
+    if (prob != null) {
+        adjProb = marketProb != null ? (prob + marketProb) / 2 : 0.5 + (prob - 0.5) * 0.7;
+        if (bookOdds) {
+            edgePct = r2((adjProb - 1 / bookOdds) * 100);
+            evPct = r2((adjProb * bookOdds - 1) * 100);
+            score = evPct;
+        } else {
+            score = r2((adjProb - 0.5) * 40); // confidence-only score, discounted
+        }
+    }
+    const verdict = (conf != null && conf >= 55 && score >= 2) ? 'pick' : 'pass';
+    const pickTier = verdict === 'pass' ? 'pass'
+        : (score >= 10 && conf >= 65) ? 'elite'
+        : score >= 5 ? 'strong' : 'lean';
+    return {
+        ...p,
+        model_probability: prob != null ? r2(prob * 100) : null,
+        adjusted_probability: adjProb != null ? r2(adjProb * 100) : null,
+        fair_odds: prob ? r2(1 / prob) : null,
+        book_odds: bookOdds || null,
+        book_implied_pct: bookOdds ? r2(100 / bookOdds) : null,
+        market_probability: marketProb != null ? r2(marketProb * 100) : null,
+        edge_pct: edgePct,
+        ev_pct: evPct,
+        value_score: score === -Infinity ? null : score,
+        verdict,
+        pick_tier: pickTier,
+        is_best: false,
+    };
+}
+
+// Mark the single best pick per fixture; return ranked best picks (pending).
+function markBestPicks(picks) {
+    const byFixture = new Map();
+    for (const p of picks) {
+        const k = String(p.api_id ?? p.id);
+        if (!byFixture.has(k)) byFixture.set(k, []);
+        byFixture.get(k).push(p);
+    }
+    const best = [];
+    for (const group of byFixture.values()) {
+        const pending = group.filter(p => p.result === 'pending');
+        const pool = pending.length ? pending : group;
+        const top = [...pool].sort((a, b) => (b.value_score ?? -999) - (a.value_score ?? -999))[0];
+        if (top) { top.is_best = true; if (pending.length) best.push(top); }
+    }
+    const ranked = best.filter(p => p.verdict === 'pick')
+        .sort((a, b) => (b.value_score ?? -999) - (a.value_score ?? -999));
+    ranked.forEach((p, i) => { p.best_rank = i + 1; });
+    return ranked;
+}
+
 // ---------- storage (Vercel Blob) ----------
 async function loadPicks() {
     const { blobs } = await list({ prefix: PICKS_PATH, limit: 1 });
@@ -382,8 +455,10 @@ app.get('/api/games', async (req, res) => {
         const cutoff = Date.now() - 3 * 86400000;
         const games = picks
             .filter(p => p.result === 'pending' || new Date(p.resolved_at || p.game_time).getTime() >= cutoff)
-            .sort((a, b) => new Date(a.game_time) - new Date(b.game_time));
-        res.json({ games });
+            .sort((a, b) => new Date(a.game_time) - new Date(b.game_time))
+            .map(enrichPick);
+        const best_picks = markBestPicks(games);
+        res.json({ games, best_picks, mode: 'best-pick' });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -632,7 +707,46 @@ app.get('/api/stats', async (req, res) => {
                 else counting = false;
             }
         }
+        // Best-pick-only history: recompute the one pick per settled fixture
+        // from pick-time confidence/odds, then flat-1u ROI. Book ROI uses only
+        // picks with a real stored book price; fair-odds ROI is a labelled
+        // proxy (settles at 1/model_probability), not real money.
+        const settledEnriched = all.filter(g => g.is_resolved && g.result !== 'push').map(enrichPick);
+        const byFix = new Map();
+        for (const g of settledEnriched) {
+            const k = String(g.api_id ?? g.id);
+            if (!byFix.has(k)) byFix.set(k, []);
+            byFix.get(k).push(g);
+        }
+        let bpWins = 0, bpLosses = 0, bpPasses = 0;
+        let bookN = 0, bookProfit = 0, fairN = 0, fairProfit = 0;
+        for (const group of byFix.values()) {
+            const top = [...group].sort((a, b) => (b.value_score ?? -999) - (a.value_score ?? -999))[0];
+            if (!top || top.verdict === 'pass') { bpPasses++; continue; }
+            const won = top.result === 'won';
+            if (won) bpWins++; else bpLosses++;
+            if (top.book_odds) { bookN++; bookProfit += won ? top.book_odds - 1 : -1; }
+            if (top.fair_odds) { fairN++; fairProfit += won ? top.fair_odds - 1 : -1; }
+        }
+        const roi = (profit, n) => n ? r2((profit / n) * 100) : null;
+        // Calibration: predicted confidence vs actual hit rate, all settled picks.
+        const buckets = [[40, 54], [55, 69], [70, 84], [85, 100]].map(([lo, hi]) => {
+            const rows = settledEnriched.filter(g => g.confidence_score >= lo && g.confidence_score <= hi);
+            const w = rows.filter(g => g.result === 'won').length;
+            return {
+                range: `${lo}-${hi}`, n: rows.length,
+                predicted_pct: rows.length ? r2(rows.reduce((a, g) => a + g.confidence_score, 0) / rows.length) : null,
+                actual_pct: rows.length ? r2((w / rows.length) * 100) : null,
+            };
+        });
         res.json({
+            bestPick: {
+                wins: bpWins, losses: bpLosses, passes: bpPasses,
+                win_rate_pct: (bpWins + bpLosses) ? r2((bpWins / (bpWins + bpLosses)) * 100) : null,
+                book_roi_pct: roi(bookProfit, bookN), book_n: bookN,
+                fair_roi_proxy_pct: roi(fairProfit, fairN), fair_n: fairN,
+            },
+            calibration: buckets,
             total: all.length,
             totalResolved: wins + losses,
             wins,
@@ -648,5 +762,5 @@ app.get('/api/stats', async (req, res) => {
     }
 });
 
-app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle };
+app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks };
 module.exports = app;
