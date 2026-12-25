@@ -111,22 +111,13 @@
                         </select>
                     </div>
                     <button onclick="toggleParlay()" class="touch flex items-center justify-center gap-2 text-sm font-medium text-blue-600 bg-blue-50 px-4 py-2.5 rounded-lg w-full md:w-auto">
-                        <i data-lucide="ticket" class="w-4 h-4"></i> Accumulator (<span id="parlay-count">0</span>)
+                        <i data-lucide="ticket" class="w-4 h-4"></i> Accumulator (<span class="parlay-count">0</span>)
                     </button>
                 </div>
 
                 <div class="bg-amber-50 border border-amber-200 text-amber-800 text-xs md:text-sm rounded-xl px-4 py-3 mb-4">
                     <strong>Test project, not betting advice.</strong> One best pick per game. Model probability is an uncalibrated estimate; fair odds = 1 / probability. Edge is shown only where real book odds exist for that line.
                 </div>
-                <section class="bg-slate-900 text-white rounded-xl shadow-sm p-4 md:p-6 mb-5 md:mb-6">
-                    <div class="flex items-center justify-between gap-3 mb-3">
-                        <h3 class="font-bold text-lg flex items-center gap-2"><i data-lucide="flame" class="w-5 h-5 text-orange-400"></i> Top Picks</h3>
-                        <span class="text-xs text-slate-400">ranked by edge / value score</span>
-                    </div>
-                    <div id="top-picks" class="space-y-2"><p class="text-sm text-slate-400">Loading best picks...</p></div>
-                    <p id="pass-note" class="text-xs text-slate-400 mt-3"></p>
-                </section>
-
                 <!-- Games Grid -->
                 <div id="games-container" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-6">
                     <!-- Cards rendered by JS -->
@@ -219,6 +210,17 @@
 
             <!-- VIEW: DAILY DIGEST -->
             <div id="view-digest" class="view-section hidden max-w-4xl mx-auto">
+                <section class="bg-slate-900 text-white rounded-xl shadow-sm p-4 md:p-6 mb-5 md:mb-6">
+                    <div class="flex items-center justify-between gap-3 mb-3">
+                        <h3 class="font-bold text-lg flex items-center gap-2"><i data-lucide="flame" class="w-5 h-5 text-orange-400"></i> Top Picks</h3>
+                        <span class="text-xs text-slate-400">ranked by edge / value score</span>
+                    </div>
+                    <div id="top-picks" class="space-y-2"><p class="text-sm text-slate-400">Loading best picks...</p></div>
+                    <p id="pass-note" class="text-xs text-slate-400 mt-3"></p>
+                    <button onclick="toggleParlay()" class="touch mt-4 flex items-center justify-center gap-2 text-sm font-medium text-white bg-blue-600 px-4 py-2.5 rounded-lg w-full">
+                        <i data-lucide="ticket" class="w-4 h-4"></i> Accumulator (<span class="parlay-count">0</span>)
+                    </button>
+                </section>
                 <div class="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
                     <div class="bg-slate-900 p-6 md:p-8 text-center text-white">
                         <h2 class="text-2xl md:text-3xl font-bold mb-2">Daily Predictions Ticket</h2>
@@ -332,7 +334,7 @@
         document.addEventListener('DOMContentLoaded', () => {
             fetchGames();
             fetchStats();
-            document.getElementById('parlay-count').textContent = parlay.length;
+            document.querySelectorAll('.parlay-count').forEach(el => el.textContent = parlay.length);
             document.getElementById('mtab-dashboard').classList.add('text-blue-400');
             document.getElementById('digest-date').textContent = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
         });
@@ -454,7 +456,7 @@
             });
             if (parlay.length !== before) {
                 saveParlay();
-                document.getElementById('parlay-count').textContent = parlay.length;
+                document.querySelectorAll('.parlay-count').forEach(el => el.textContent = parlay.length);
                 if (isParlayOpen) updateParlayUI();
             }
         }
@@ -753,7 +755,7 @@
                 parlay.push(game);
             }
             saveParlay();
-            document.getElementById('parlay-count').textContent = parlay.length;
+            document.querySelectorAll('.parlay-count').forEach(el => el.textContent = parlay.length);
             renderGames(); // Update button states
             if (isParlayOpen) updateParlayUI();
         }
@@ -763,7 +765,7 @@
             if (!window.confirm(`Remove all ${parlay.length} selection(s) from the parlay?`)) return;
             parlay = [];
             saveParlay();
-            document.getElementById('parlay-count').textContent = 0;
+            document.querySelectorAll('.parlay-count').forEach(el => el.textContent = 0);
             renderGames();
             updateParlayUI();
             showToast('Parlay cleared.', 'success');
