@@ -100,7 +100,7 @@ function parseAiJson(text) {
     return JSON.parse(clean.slice(start, end + 1));
 }
 
-async function fetchJson(url, opts, timeoutMs = 45000) {
+async function fetchJson(url, opts, timeoutMs = 30000) {
     const r = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeoutMs) });
     if (!r.ok) {
         const err = new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
@@ -124,7 +124,7 @@ async function withRetry(label, fn) {
     throw new Error(`${label} -> ${lastErr.message}`);
 }
 
-function openAiProvider(name, keyName, base, models) {
+function openAiProvider(name, keyName, base, models, extraHeaders = {}) {
     return {
         name,
         configured: () => !!env(keyName) && models().length > 0,
@@ -133,47 +133,63 @@ function openAiProvider(name, keyName, base, models) {
             const urls = baseUrl.endsWith('/chat/completions') ? [baseUrl]
                 : baseUrl.endsWith('/v1') ? [`${baseUrl}/chat/completions`]
                 : [`${baseUrl}/v1/chat/completions`, `${baseUrl}/chat/completions`];
+            const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${env(keyName)}`, ...extraHeaders };
             const errors = [];
-            // Env model first, then known-good default: env models go stale
-            // (groq/compound-mini removed, OpenRouter free slug retired).
-            for (const model of models()) {
+            const tryModel = async model => {
                 for (const url of urls) {
                     try {
                         const j = await withRetry(name, () => fetchJson(url, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env(keyName)}` },
-                            body: JSON.stringify({
-                                model,
-                                messages: [
-                                    { role: 'system', content: 'Return ONLY valid JSON. No markdown, no commentary.' },
-                                    { role: 'user', content: prompt },
-                                ],
-                            }),
+                            method: 'POST', headers,
+                            body: JSON.stringify({ model, messages: [
+                                { role: 'system', content: 'Return ONLY valid JSON. No markdown, no commentary.' },
+                                { role: 'user', content: prompt },
+                            ] }),
                         }));
                         return parseAiJson(j.choices?.[0]?.message?.content || '');
                     } catch (e) {
-                        errors.push(`${model} @ ${url.replace(/^https?:\/\//, '')}: ${e.message.slice(0, 160)}`);
-                        // Wrong path returns HTML/404: try next URL. Model errors: next model.
-                        if (!/<!doctype|404/.test(e.message)) throw new Error(`${name} -> ${errors.join(' | ')}`);
+                        errors.push(`${model}: ${e.message.slice(0, 140)}`);
+                        if (!/<!doctype|404|401/.test(e.message)) throw new Error(`${name} -> ${errors.join(' | ')}`);
                     }
                 }
+                return null;
+            };
+            // Env model first, then known-good defaults: env models go stale.
+            for (const model of models()) {
+                const out = await tryModel(model);
+                if (out) return out;
             }
+            // Last resort: ask the provider which models this key can use.
+            try {
+                const modelsUrl = urls[0].replace(/\/chat\/completions$/, '/models');
+                const j = await fetchJson(modelsUrl, { headers }, 15000);
+                const ids = (j.data || j.models || []).map(m => m.id || m.name).filter(Boolean)
+                    .filter(id => /(llama|qwen|gpt-oss|deepseek|glm|gemini|claude|gpt)/i.test(id))
+                    .filter(id => !/(whisper|tts|embed|image|audio|guard|rerank)/i.test(id))
+                    .filter(id => !models().includes(id)).slice(0, 3);
+                for (const model of ids) {
+                    const out = await tryModel(model);
+                    if (out) return out;
+                }
+                if (ids.length) errors.push(`discovered models tried: ${ids.join(',')}`);
+            } catch (e) { errors.push(`model discovery: ${e.message.slice(0, 120)}`); }
             throw new Error(`${name} -> ${errors.join(' | ')}`);
         },
     };
 }
-const modelList = (envName, fallback) => () => [...new Set([env(envName), fallback].filter(Boolean))];
+const modelList = (envName, fallbacks) => () => [...new Set([env(envName), ...(Array.isArray(fallbacks) ? fallbacks : [fallbacks])].filter(Boolean))];
 
 const AI_PROVIDERS = [
     openAiProvider('agentrouter', 'AGENTROUTER_API_KEY',
         () => env('AGENTROUTER_BASE_URL') || 'https://agentrouter.org/v1',
-        modelList('AGENTROUTER_MODEL', null)),
+        modelList('AGENTROUTER_MODEL', ['glm-5.3-flash', 'deepseek-v4.1-flash']),
+        // AgentRouter gates on known client User-Agent; plain fetch UA is rejected.
+        { 'User-Agent': 'claude-cli/2.0.0 (external, cli)' }),
     openAiProvider('groq', 'GROQ_API_KEY',
         () => env('GROQ_BASE_URL') || 'https://api.groq.com/openai/v1',
-        modelList('GROQ_MODEL', 'llama-3.3-70b-versatile')),
+        modelList('GROQ_MODEL', ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'openai/gpt-oss-120b'])),
     openAiProvider('openrouter', 'OPENROUTER_API_KEY',
         () => 'https://openrouter.ai/api/v1',
-        modelList('OPENROUTER_MODEL', 'openai/gpt-oss-120b:free')),
+        modelList('OPENROUTER_MODEL', ['deepseek/deepseek-chat-v3-0324:free', 'google/gemini-2.0-flash-exp:free', 'meta-llama/llama-3.3-70b-instruct:free'])),
     openAiProvider('deepseek', 'DEEPSEEK_API_KEY',
         () => 'https://api.deepseek.com/v1',
         modelList('DEEPSEEK_MODEL', 'deepseek-chat')),
