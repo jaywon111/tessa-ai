@@ -683,6 +683,15 @@ app.all('/api/update-results', async (req, res) => {
     }
 });
 
+// WAT (Africa/Lagos) calendar date key for an instant, e.g. "2026-12-26".
+function watDateKey(iso) {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
+}
+function watLabel(dateKey) {
+    return new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', weekday: 'short', day: 'numeric', month: 'short' })
+        .format(new Date(`${dateKey}T12:00:00Z`));
+}
+
 // GET /api/stats - accuracy dashboard
 app.get('/api/stats', async (req, res) => {
     try {
@@ -739,6 +748,49 @@ app.get('/api/stats', async (req, res) => {
                 actual_pct: rows.length ? r2((w / rows.length) * 100) : null,
             };
         });
+        // Recent results = yesterday in WAT, every fixture and every line.
+        // (Old behaviour took the latest 10 picks, which cut fixtures in half
+        // and, sorted wins-first in the UI, hid the losses.)
+        const resolvedByDay = new Map();
+        for (const g of all.filter(x => x.is_resolved && x.actual_home != null)) {
+            const k = watDateKey(g.game_time);
+            if (!resolvedByDay.has(k)) resolvedByDay.set(k, []);
+            resolvedByDay.get(k).push(g);
+        }
+        const todayWat = watDateKey(new Date().toISOString());
+        const yesterdayWat = watDateKey(new Date(Date.now() - 86400000).toISOString());
+        const dayKeys = [...resolvedByDay.keys()].sort();
+        const recentKey = resolvedByDay.has(yesterdayWat) ? yesterdayWat
+            : ([...dayKeys].reverse().find(k => k < todayWat) || dayKeys[dayKeys.length - 1] || null);
+        const dayPicks = recentKey
+            ? resolvedByDay.get(recentKey).map(enrichPick).sort((a, b) => new Date(a.game_time) - new Date(b.game_time))
+            : [];
+        markBestPicks(dayPicks);
+        const fixtureMap = new Map();
+        for (const p of dayPicks) {
+            const k = String(p.api_id ?? p.id);
+            if (!fixtureMap.has(k)) fixtureMap.set(k, {
+                api_id: p.api_id, home_team: p.home_team, away_team: p.away_team,
+                game_time: p.game_time, actual_home: p.actual_home, actual_away: p.actual_away,
+                league: p.league, picks: [],
+            });
+            fixtureMap.get(k).picks.push(p);
+        }
+        const fixtures = [...fixtureMap.values()];
+        const bestDay = dayPicks.filter(p => p.is_best);
+        const recent_day = {
+            date_wat: recentKey,
+            label: recentKey ? watLabel(recentKey) : null,
+            is_yesterday: recentKey === yesterdayWat,
+            fixtures,
+            summary: {
+                fixtures: fixtures.length,
+                best_wins: bestDay.filter(p => p.result === 'won').length,
+                best_losses: bestDay.filter(p => p.result === 'lost').length,
+                line_wins: dayPicks.filter(p => p.result === 'won').length,
+                line_losses: dayPicks.filter(p => p.result === 'lost').length,
+            },
+        };
         res.json({
             bestPick: {
                 wins: bpWins, losses: bpLosses, passes: bpPasses,
@@ -752,7 +804,8 @@ app.get('/api/stats', async (req, res) => {
             wins,
             losses,
             streak,
-            recent: games.slice(0, 10),
+            recent: dayPicks,
+            recent_day,
             byConfidence: byConf,
             byMarket,
             byLine,

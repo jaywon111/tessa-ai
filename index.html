@@ -181,7 +181,7 @@
                     </div>
                     <div class="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-slate-100">
                         <h3 class="font-semibold text-slate-700 flex items-center justify-between cursor-pointer select-none" onclick="toggleRecent()">
-                        <span class="flex items-center gap-2">Recent Results <span id="recent-count" class="text-xs font-normal text-slate-400"></span></span>
+                        <span class="flex items-center gap-2"><span id="recent-title">Recent Results</span> <span id="recent-count" class="text-xs font-normal text-slate-400"></span></span>
                         <i data-lucide="chevron-down" id="recent-chevron" class="w-5 h-5 text-slate-400 transition-transform duration-200"></i>
                     </h3>
                         <div id="recent-results-body" class="hidden">
@@ -199,9 +199,6 @@
                                     <!-- Populated by JS -->
                                 </tbody>
                             </table>
-                        </div>
-                        <div id="recent-show-more-wrap" class="mt-3 text-center">
-                            <button onclick="showMoreRecent(event)" class="text-sm font-medium text-blue-600 hover:text-blue-700">Show all</button>
                         </div>
                         </div>
                     </div>
@@ -881,63 +878,39 @@
                 ls.innerHTML += `<div class="rounded-lg border border-slate-100 p-4"><p class="text-sm text-slate-500 font-medium mb-1">BTTS</p><h3 class="text-2xl font-bold text-blue-600">${bttsPct}</h3><p class="text-sm text-slate-500">${btts.wins}-${btts.losses} (W-L)</p></div>`;
             }
 
-            // Recent Results Table
+            // Recent Results: yesterday (WAT), every fixture, score + all lines.
             const tbody = document.getElementById('recent-results-tbody');
-            tbody.innerHTML = '';
             const cardBox = document.getElementById('recent-results-cards');
-            cardBox.innerHTML = '';
-            // Wins on top, losses underneath; stable sort keeps most-recent-first within each group.
-            const sortedRecent = [...stats.recent].sort((a, b) =>
-                (a.result === 'won' ? 0 : 1) - (b.result === 'won' ? 0 : 1));
-            // Folded by default; show a capped slice until "Show all" is tapped.
+            const rd = stats.recent_day || { fixtures: [], summary: {} };
+            const titleEl = document.getElementById('recent-title');
+            if (titleEl) titleEl.textContent = rd.label
+                ? `${rd.is_yesterday ? 'Yesterday' : 'Results'} · ${rd.label} (WAT)` : 'Recent Results';
             const countEl = document.getElementById('recent-count');
-            if (countEl) countEl.textContent = `(${stats.recent.length})`;
-            const shown = recentExpanded ? sortedRecent : sortedRecent.slice(0, RECENT_LIMIT);
-            const wrap = document.getElementById('recent-show-more-wrap');
-            if (wrap) wrap.style.display = sortedRecent.length > RECENT_LIMIT ? '' : 'none';
-            window.__latestRecent = sortedRecent;
-            // Group picks from the same match into one card: "Torino vs Como" with all its lines together.
-            const groups = [];
-            const byKey = {};
-            shown.forEach(game => {
-                const k = `${game.home_team}|${game.away_team}`;
-                if (!byKey[k]) { byKey[k] = { home: game.home_team, away: game.away_team, rows: [] }; groups.push(byKey[k]); }
-                byKey[k].rows.push(game);
-            });
-            groups.forEach(grp => {
-                const rowsHtml = grp.rows.map(game => {
-                    let rClass = game.result === 'won' ? 'text-green-600 bg-green-50' : 'text-red-600 bg-red-50';
-                    return `<div class="flex items-center justify-between gap-3 py-1.5 border-b border-slate-100 last:border-0">
-                            <span class="text-xs text-slate-600">${pickLabel(game)}</span>
-                            <span class="shrink-0 px-2.5 py-1 rounded text-xs font-bold ${rClass}">${game.result.toUpperCase()}</span>
-                        </div>`;
-                }).join('');
-                const anyWin = grp.rows.some(g => g.result === 'won');
-                const allSame = grp.rows.every(g => g.result === grp.rows[0].result);
-                const badgeCls = allSame ? (grp.rows[0].result === 'won' ? 'text-green-600 bg-green-50' : 'text-red-600 bg-red-50') : 'text-slate-600 bg-slate-100';
-                const badgeTxt = allSame ? grp.rows[0].result.toUpperCase() : `${grp.rows.filter(g=>g.result==='won').length}/${grp.rows.length}`;
-                cardBox.innerHTML += `
-                    <div class="p-3 rounded-lg border border-slate-100 bg-slate-50">
+            if (countEl) countEl.textContent = rd.fixtures.length
+                ? `(${rd.fixtures.length} games · best ${rd.summary.best_wins}-${rd.summary.best_losses})` : '';
+            const badge = r => `<span class="shrink-0 px-2.5 py-1 rounded text-xs font-bold ${r === 'won' ? 'text-green-600 bg-green-50' : r === 'lost' ? 'text-red-600 bg-red-50' : 'text-slate-600 bg-slate-100'}">${String(r).toUpperCase()}</span>`;
+            if (!rd.fixtures.length) {
+                cardBox.innerHTML = '<p class="text-sm text-slate-500 py-2">No completed games yesterday (WAT) yet. Tap Update Results after full time.</p>';
+                tbody.innerHTML = '<tr><td colspan="3" class="px-4 py-3 text-slate-500">No completed games yesterday (WAT) yet.</td></tr>';
+            } else {
+                cardBox.innerHTML = rd.fixtures.map(f => {
+                    const best = f.picks.find(x => x.is_best);
+                    const rows = f.picks.map(g => `<div class="flex items-center justify-between gap-3 py-1.5 border-b border-slate-100 last:border-0">
+                            <span class="text-xs text-slate-600">${g.is_best ? '★ Best · ' : ''}${pickLabel(g)}</span>${badge(g.result)}</div>`).join('');
+                    return `<div class="p-3 rounded-lg border border-slate-100 bg-slate-50">
                         <div class="flex items-center justify-between gap-3 mb-1">
                             <div class="min-w-0">
-                                <p class="font-medium text-slate-800 text-sm truncate">${grp.home}</p>
-                                <p class="text-xs text-slate-400 truncate">vs ${grp.away}</p>
+                                <p class="font-medium text-slate-800 text-sm">${f.home_team} <span class="font-bold">${f.actual_home}-${f.actual_away}</span> ${f.away_team}</p>
+                                <p class="text-xs text-slate-400">${formatWAT(f.game_time)} · full time</p>
                             </div>
-                            <span class="shrink-0 px-2.5 py-1.5 rounded text-xs font-bold ${badgeCls}">${badgeTxt}</span>
-                        </div>
-                        ${rowsHtml}
-                    </div>
-                `;
-                grp.rows.forEach(game => {
-                    let rClass = game.result === 'won' ? 'text-green-600 bg-green-50' : 'text-red-600 bg-red-50';
-                    tbody.innerHTML += `
-                        <tr class="border-b border-slate-100 last:border-0">
-                            <td class="px-4 py-3 font-medium text-slate-800">${game.home_team} <span class="text-xs text-slate-400 font-normal">vs ${game.away_team}</span><p class="text-xs text-slate-500 mt-0.5">${pickLabel(game)}</p></td>
-                            <td class="px-4 py-3 text-right"><span class="px-2 py-1 rounded text-xs font-bold ${rClass}">${game.result.toUpperCase()}</span></td>
-                        </tr>
-                    `;
-                });
-            });
+                            ${best ? badge(best.result) : ''}
+                        </div>${rows}</div>`;
+                }).join('');
+                tbody.innerHTML = rd.fixtures.flatMap(f => f.picks.map(g => `<tr class="border-b border-slate-100 last:border-0">
+                    <td class="px-4 py-3 font-medium text-slate-800">${f.home_team} ${f.actual_home}-${f.actual_away} ${f.away_team}<p class="text-xs text-slate-500 mt-0.5">${formatWAT(f.game_time)}</p></td>
+                    <td class="px-4 py-3">${g.is_best ? '★ Best · ' : ''}${pickLabel(g)}</td>
+                    <td class="px-4 py-3 text-right">${badge(g.result)}</td></tr>`)).join('');
+            }
 
             // Chart
             const ctx = document.getElementById('confidenceChart').getContext('2d');
@@ -971,72 +944,13 @@
             });
         }
 
-        // --- Recent Results fold + pagination ---
-        function renderRecentInto(cardBox, tbody, list) {
-            const groups = [];
-            const byKey = {};
-            list.forEach(game => {
-                const k = `${game.home_team}|${game.away_team}`;
-                if (!byKey[k]) { byKey[k] = { home: game.home_team, away: game.away_team, rows: [] }; groups.push(byKey[k]); }
-                byKey[k].rows.push(game);
-            });
-            groups.forEach(grp => {
-                const rowsHtml = grp.rows.map(game => {
-                    let rClass = game.result === 'won' ? 'text-green-600 bg-green-50' : 'text-red-600 bg-red-50';
-                    return `<div class="flex items-center justify-between gap-3 py-1.5 border-b border-slate-100 last:border-0">
-                            <span class="text-xs text-slate-600">${pickLabel(game)}</span>
-                            <span class="shrink-0 px-2.5 py-1 rounded text-xs font-bold ${rClass}">${game.result.toUpperCase()}</span>
-                        </div>`;
-                }).join('');
-                const allSame = grp.rows.every(g => g.result === grp.rows[0].result);
-                const badgeCls = allSame ? (grp.rows[0].result === 'won' ? 'text-green-600 bg-green-50' : 'text-red-600 bg-red-50') : 'text-slate-600 bg-slate-100';
-                const badgeTxt = allSame ? grp.rows[0].result.toUpperCase() : `${grp.rows.filter(g=>g.result==='won').length}/${grp.rows.length}`;
-                cardBox.innerHTML += `
-                    <div class="p-3 rounded-lg border border-slate-100 bg-slate-50">
-                        <div class="flex items-center justify-between gap-3 mb-1">
-                            <div class="min-w-0">
-                                <p class="font-medium text-slate-800 text-sm truncate">${grp.home}</p>
-                                <p class="text-xs text-slate-400 truncate">vs ${grp.away}</p>
-                            </div>
-                            <span class="shrink-0 px-2.5 py-1.5 rounded text-xs font-bold ${badgeCls}">${badgeTxt}</span>
-                        </div>
-                        ${rowsHtml}
-                    </div>
-                `;
-                grp.rows.forEach(game => {
-                    let rClass = game.result === 'won' ? 'text-green-600 bg-green-50' : 'text-red-600 bg-red-50';
-                    tbody.innerHTML += `
-                        <tr class="border-b border-slate-100 last:border-0">
-                            <td class="px-4 py-3 font-medium text-slate-800">${game.home_team} <span class="text-xs text-slate-400 font-normal">vs ${game.away_team}</span><p class="text-xs text-slate-500 mt-0.5">${pickLabel(game)}</p></td>
-                            <td class="px-4 py-3 text-right"><span class="px-2 py-1 rounded text-xs font-bold ${rClass}">${game.result.toUpperCase()}</span></td>
-                        </tr>
-                    `;
-                });
-            });
-        }
-        const RECENT_LIMIT = 5;
+        // --- Recent Results fold ---
         let recentExpanded = false;
         function toggleRecent(forceOpen) {
             recentExpanded = typeof forceOpen === 'boolean' ? forceOpen : !recentExpanded;
-            const body = document.getElementById('recent-results-body');
+            document.getElementById('recent-results-body').classList.toggle('hidden', !recentExpanded);
             const chev = document.getElementById('recent-chevron');
-            body.classList.toggle('hidden', !recentExpanded);
-            chev.style.transform = recentExpanded ? 'rotate(180deg)' : '';
-            if (recentExpanded && typeof renderStats === 'function') { /* results already rendered */ }
-        }
-        function showMoreRecent(ev) {
-            if (ev) ev.stopPropagation();
-            if (!recentExpanded) { toggleRecent(true); document.getElementById('recent-results-body').classList.remove('hidden'); const ch = document.getElementById('recent-chevron'); if (ch) ch.style.transform = 'rotate(180deg)'; }
-            const all = window.__latestRecent || [];
-            const cardBox2 = document.getElementById('recent-results-cards');
-            const tbody2 = document.getElementById('recent-results-tbody');
-            if (!cardBox2 || !tbody2) return;
-            if (tbody2.children.length < RECENT_LIMIT && cardBox2.children.length < RECENT_LIMIT) { /* capped render, fine */ }
-            cardBox2.innerHTML = '';
-            tbody2.innerHTML = '';
-            renderRecentInto(cardBox2, tbody2, all);
-            const wrap = document.getElementById('recent-show-more-wrap');
-            if (wrap) wrap.style.display = 'none';
+            if (chev) chev.style.transform = recentExpanded ? 'rotate(180deg)' : '';
         }
 
         // --- Daily Digest ---
