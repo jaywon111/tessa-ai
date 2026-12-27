@@ -20,7 +20,15 @@
     },
     {
       "path": "/api/update-results",
-      "schedule": "0 22 * * *"
+      "schedule": "0 18 * * *"
+    },
+    {
+      "path": "/api/update-results",
+      "schedule": "0 21 * * *"
+    },
+    {
+      "path": "/api/update-results",
+      "schedule": "30 23 * * *"
     }
   ],
   "cleanUrls": false,
