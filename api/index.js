@@ -434,11 +434,94 @@ function oddsLine(o) {
     return `Bookmaker odds (vig removed): ${parts.join('; ')}.`;
 }
 
+// ---------- PitchAPI xG (chance quality form) ----------
+// Live when PITCHAPI_API_KEY is set in Vercel env (free tier 15k/day, header X-API-KEY).
+// Otherwise falls back to the committed snapshot api/xg-form.json (refreshed via the
+// Muse custom.pitchapi connector). Snapshot older than 14 days is ignored, and any
+// failure degrades to goals form only. xG never blocks a sync.
+const PITCH_BASE = 'https://api.pitchapi.dev/v1';
+const PITCH_LEAGUE = { PL: 'l_4WFCIZ', PD: 'l_0ErfuF', SA: 'l_0ALvwF', BL1: 'l_1Isor4', FL1: 'l_3FJFUl', CL: 'l_0bfbkO' };
+const XG_CACHE_PATH = 'tessa/xg-cache.json';
+const XG_TTL_MS = 24 * 3600 * 1000;
+let xgSnapshot = null;
+try { xgSnapshot = require('./xg-form.json'); } catch (e) { xgSnapshot = null; }
+
+async function pitch(path) {
+    const r = await fetch(`${PITCH_BASE}${path}`, {
+        headers: { 'X-API-KEY': env('PITCHAPI_API_KEY') },
+        cache: 'no-store', signal: AbortSignal.timeout(20000),
+    });
+    if (!r.ok) throw new Error(`pitchapi ${path} -> ${r.status}`);
+    return (await r.json()).data;
+}
+
+// Last-5 team xG for/against from the last 50 finished matches of each candidate league.
+async function fetchXgForm(codes) {
+    const season = (() => { const d = new Date(); const y = d.getUTCMonth() >= 6 ? d.getUTCFullYear() : d.getUTCFullYear() - 1; return `${y}/${y + 1}`; })();
+    const teams = {};
+    for (const code of codes) {
+        const lid = PITCH_LEAGUE[code];
+        if (!lid) continue;
+        const d = await pitch(`/leagues/${lid}/matches?season=${season}`);
+        const fin = (d.matches || []).filter(m => m.status === 'finished').slice(-50);
+        for (let i = 0; i < fin.length; i += 10) {
+            await Promise.all(fin.slice(i, i + 10).map(async m => {
+                try {
+                    const sd = await pitch(`/matches/${m.id}/shots`);
+                    const shots = (sd.periods || []).flatMap(p => p.shots || []);
+                    const agg = tid => {
+                        const ts = shots.filter(s => s.team_id === tid);
+                        return { xg: ts.reduce((s, x) => s + (x.expected_goals || 0), 0), shots: ts.length, big: ts.filter(x => (x.expected_goals || 0) >= 0.3).length };
+                    };
+                    for (const [side, opp] of [['home_team', 'away_team'], ['away_team', 'home_team']]) {
+                        const t = m[side], o = m[opp], a = agg(t.id), b = agg(o.id);
+                        (teams[t.name] = teams[t.name] || { league: code, matches: [] }).matches.push({
+                            date: m.date, xg_for: Math.round(a.xg * 100) / 100, xg_against: Math.round(b.xg * 100) / 100,
+                            shots: a.shots, shots_against: b.shots, big_chances: a.big,
+                        });
+                    }
+                } catch (e) { /* one match missing shots must not kill xG */ }
+            }));
+        }
+    }
+    for (const e of Object.values(teams)) e.matches = e.matches.sort((a, b) => String(a.date).localeCompare(String(b.date))).slice(-5);
+    return { generated_at: new Date().toISOString(), source: 'pitchapi-live', teams };
+}
+
+async function loadXgForm(codes) {
+    if (env('PITCHAPI_API_KEY')) {
+        try {
+            const { blobs } = await list({ prefix: XG_CACHE_PATH, limit: 1 });
+            const blob = blobs.find(b => b.pathname === XG_CACHE_PATH);
+            if (blob) {
+                const cached = await (await fetch(blob.url, { cache: 'no-store' })).json();
+                if (Date.now() - new Date(cached.generated_at).getTime() < XG_TTL_MS) return { form: cached, note: 'pitchapi cache' };
+            }
+            const fresh = await fetchXgForm(codes);
+            await put(XG_CACHE_PATH, JSON.stringify(fresh), { access: 'public', addRandomSuffix: false, allowOverwrite: true, contentType: 'application/json', cacheControlMaxAge: 0 });
+            return { form: fresh, note: 'pitchapi live' };
+        } catch (e) { /* fall through to snapshot */ }
+    }
+    if (xgSnapshot && Date.now() - new Date(xgSnapshot.generated_at).getTime() < 14 * 86400000) {
+        return { form: xgSnapshot, note: `pitchapi snapshot ${xgSnapshot.generated_at.slice(0, 10)}` };
+    }
+    return { form: null, note: 'xg unavailable: goals form only' };
+}
+
+function xgLine(name, form) {
+    if (!form) return null;
+    const key = Object.keys(form.teams).find(k => sameTeam(k, name));
+    const ms = key ? form.teams[key].matches : [];
+    if (!ms.length) return null;
+    const avg = f => (ms.reduce((s, m) => s + f(m), 0) / ms.length).toFixed(2);
+    return `xG last${ms.length}: created ${avg(m => m.xg_for)}/match, conceded ${avg(m => m.xg_against)}/match, shots ${avg(m => m.shots)}, big chances ${avg(m => m.big_chances)}/match`;
+}
+
 // ---------- routes ----------
 
 // GET /api/health - env presence booleans only, never values
 app.get('/api/health', (req, res) => {
-    const names = ['FOOTBALL_DATA_TOKEN', 'ODDS_API_KEY', 'BLOB_READ_WRITE_TOKEN',
+    const names = ['FOOTBALL_DATA_TOKEN', 'ODDS_API_KEY', 'PITCHAPI_API_KEY', 'BLOB_READ_WRITE_TOKEN',
         'AGENTROUTER_API_KEY', 'AGENTROUTER_MODEL', 'GROQ_API_KEY', 'OPENROUTER_API_KEY',
         'DEEPSEEK_API_KEY', 'GEMINI_API_KEY'];
     res.json({
@@ -515,6 +598,8 @@ app.all('/api/sync', async (req, res) => {
             oddsNotes.push('ODDS_API_KEY not set: sync ran on form only');
         }
         const candOdds = candidates.map(m => findOdds(m, oddsCache));
+        const { form: xgForm, note: xgNote } = await loadXgForm([...new Set(candidates.map(m => m.competition.code))]);
+        const xgMatched = candidates.filter(m => xgLine(m.homeTeam.name, xgForm) && xgLine(m.awayTeam.name, xgForm)).length;
 
         // Team recent form: one finished-matches call per league (covers all teams at once)
         const codes = [...new Set(candidates.map(m => m.competition.code))];
@@ -568,12 +653,13 @@ app.all('/api/sync', async (req, res) => {
         const table = candidates.map((m, i) => {
             const h = teamForm(m.competition.code, m.homeTeam.id);
             const a = teamForm(m.competition.code, m.awayTeam.id);
-            return `#${i + 1} ${m.competition.code} ${m.homeTeam.name} vs ${m.awayTeam.name} (kickoff ${m.utcDate})\n  ${describe('HOME ' + m.homeTeam.name, h)}\n  ${describe('AWAY ' + m.awayTeam.name, a)}\n  ${oddsLine(candOdds[i])}`;
+            const xh = xgLine(m.homeTeam.name, xgForm), xa = xgLine(m.awayTeam.name, xgForm);
+            return `#${i + 1} ${m.competition.code} ${m.homeTeam.name} vs ${m.awayTeam.name} (kickoff ${m.utcDate})\n  ${describe('HOME ' + m.homeTeam.name, h)}${xh ? `\n  HOME ${xh}` : ''}\n  ${describe('AWAY ' + m.awayTeam.name, a)}${xa ? `\n  AWAY ${xa}` : ''}\n  ${oddsLine(candOdds[i])}`;
         }).join('\n');
 
         const prompt = `You are a football betting analyst. For each match, grade ALL THREE over/under lines separately: 1.5, 2.5 and 3.5 goals (full time). For each line, choose Over or Under and give your own confidence for THAT line. Lines can disagree (e.g. Over 1.5 with Under 3.5). Also give a BTTS (both teams to score) Yes or No pick for every match.
 
-Confidence (0-100) is your calibrated probability that that specific pick wins. Use 70+ only when the stats clearly agree. 55-69 is a moderate edge. 40-54 is a weak edge. Below 40 means no real edge. Samples are small (5-8 matches), so be conservative. Use the home-only and away-only splits when the match venue matters. Bookmaker odds, when given, are the market's own probability (vig removed) for each line: weigh them against form, lean toward the market unless the form edge is strong.
+Confidence (0-100) is your calibrated probability that that specific pick wins. Use 70+ only when the stats clearly agree. 55-69 is a moderate edge. 40-54 is a weak edge. Below 40 means no real edge. Samples are small (5-8 matches), so be conservative. Use the home-only and away-only splits when the match venue matters. xG lines, when given, measure chance quality created/conceded and are a cleaner strength signal than goals alone: a team scoring above its xG is likely to cool off, and one creating high xG without scoring is due goals. Weigh xG against goals form, do not double count them. Bookmaker odds, when given, are the market's own probability (vig removed) for each line: weigh them against form, lean toward the market unless the form edge is strong.
 reasoning is REQUIRED for every line: one sentence citing the specific numbers behind that line's pick.
 
 Return ONLY a JSON array, one object per match, in order:
@@ -638,7 +724,7 @@ ${table}`;
         });
 
         await savePicks(picks);
-        res.json({ success: true, candidates: candidates.length, added, skipped_invalid, lines: OU_LINES, ai: { provider: aiProvider, fallback_errors: aiErrors }, odds: { requests: oddsRequests, fetched: oddsFetched, matched: candOdds.filter(Boolean).length, notes: oddsNotes } });
+        res.json({ success: true, candidates: candidates.length, added, skipped_invalid, lines: OU_LINES, ai: { provider: aiProvider, fallback_errors: aiErrors }, odds: { requests: oddsRequests, fetched: oddsFetched, matched: candOdds.filter(Boolean).length, notes: oddsNotes }, xg: { matched: xgMatched, note: xgNote } });
     } catch (err) {
         console.error('sync error', err);
         res.status(500).json({ error: err.message });
@@ -815,5 +901,5 @@ app.get('/api/stats', async (req, res) => {
     }
 });
 
-app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks };
+app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks, xgLine, loadXgForm };
 module.exports = app;
