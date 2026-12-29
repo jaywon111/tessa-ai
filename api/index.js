@@ -51,15 +51,22 @@ const r2 = n => Math.round(n * 100) / 100;
 function enrichPick(p) {
     const conf = p.confidence_score != null ? p.confidence_score : null;
     const prob = conf != null ? conf / 100 : null;
-    let bookOdds = null, marketProb = null;
-    if (p.market !== 'BTTS' && p.odds?.totals) {
-        const t = p.odds.totals[String(p.line ?? DEFAULT_LINE)];
-        if (t) {
-            bookOdds = p.pick === 'Over' ? t.best_over : t.best_under;
-            const imp = p.pick === 'Over' ? t.implied_over_pct : t.implied_under_pct;
-            if (imp != null) marketProb = imp / 100;
+    let bookOdds = null, marketProb = null, closingOdds = null;
+    const sideOf = (o) => {
+        if (!o) return null;
+        if (p.market === 'BTTS') {
+            const b = o.btts; if (!b) return null;
+            return { price: p.pick === 'Yes' ? b.best_yes : b.best_no,
+                     imp: p.pick === 'Yes' ? b.implied_yes_pct : b.implied_no_pct };
         }
-    }
+        const t = o.totals?.[String(p.line ?? DEFAULT_LINE)]; if (!t) return null;
+        return { price: p.pick === 'Over' ? t.best_over : t.best_under,
+                 imp: p.pick === 'Over' ? t.implied_over_pct : t.implied_under_pct };
+    };
+    const side = sideOf(p.odds);
+    if (side) { bookOdds = side.price; if (side.imp != null) marketProb = side.imp / 100; }
+    const closingSide = sideOf(p.closing_odds);
+    if (closingSide) closingOdds = closingSide.price;
     let adjProb = null, edgePct = null, evPct = null, score = -Infinity;
     if (prob != null) {
         adjProb = marketProb != null ? (prob + marketProb) / 2 : 0.5 + (prob - 0.5) * 0.7;
@@ -85,6 +92,10 @@ function enrichPick(p) {
         market_probability: marketProb != null ? r2(marketProb * 100) : null,
         edge_pct: edgePct,
         ev_pct: evPct,
+        book_source: p.odds?.source || null,
+        closing_odds: closingOdds || null,
+        // CLV: pick-time price vs closing price. Positive means Tessa beat the close.
+        clv_pct: (bookOdds && closingOdds) ? r2((bookOdds / closingOdds - 1) * 100) : null,
         value_score: score === -Infinity ? null : score,
         verdict,
         pick_tier: pickTier,
@@ -429,9 +440,131 @@ function findOdds(m, cache) {
 
 function oddsLine(o) {
     if (!o) return 'Bookmaker odds: none found for this fixture (rely on form only).';
-    const parts = Object.entries(o.totals).sort(([a], [b]) => Number(a) - Number(b))
-        .map(([line, t]) => `Over/Under ${line}: market implied P(over)=${t.implied_over_pct}% (P(under)=${t.implied_under_pct}%), ${t.books} UK books`);
-    return `Bookmaker odds (vig removed): ${parts.join('; ')}.`;
+    const parts = Object.entries(o.totals || {}).sort(([a], [b]) => Number(a) - Number(b))
+        .map(([line, t]) => `Over/Under ${line}: market implied P(over)=${t.implied_over_pct}% (P(under)=${t.implied_under_pct}%)`);
+    if (o.btts) parts.push(`BTTS: market implied P(yes)=${o.btts.implied_yes_pct}% (P(no)=${o.btts.implied_no_pct}%)`);
+    const src = String(o.source || '').includes('oddsdirect') ? 'bet365 via OddsDirect' : 'UK books';
+    return `Bookmaker odds (${src}, vig removed): ${parts.join('; ')}.`;
+}
+
+
+// ---------- OddsDirect bet365 prices (free Trial: 50k/month) ----------
+// Live when ODDS_DIRECT_API_KEY is set in Vercel env (header X-API-Key).
+// Otherwise falls back to committed snapshot api/odds-snapshot.json refreshed
+// via Muse custom.oddsdirect connector, ignored after 48h. Finished fixtures
+// keep last pre-match prices = closing prices for CLV grading. Any failure
+// degrades to The Odds API cache / form only and never blocks a sync.
+const OD_BASE = 'https://oddsdirect.dev/api';
+const OD_COMP = { PL: '91422157', PD: '135650998', SA: '92269709', BL1: '135680139', FL1: '135119473', CL: '94400598' };
+const OD_CACHE_PATH = 'tessa/oddsdirect-cache.json';
+const OD_TTL_MS = 12 * 3600 * 1000;
+let oddsSnapshot = null;
+try { oddsSnapshot = require('./odds-snapshot.json'); } catch (e) { oddsSnapshot = null; }
+
+async function od(path) {
+    const r = await fetch(`${OD_BASE}${path}`, {
+        headers: { 'X-API-Key': env('ODDS_DIRECT_API_KEY') },
+        cache: 'no-store', signal: AbortSignal.timeout(20000),
+    });
+    if (!r.ok) throw new Error(`oddsdirect ${path} -> ${r.status}`);
+    return (await r.json()).data;
+}
+
+// Vig-removed implied pct + bet365 price per side for OU lines and BTTS.
+function summarizeOddsDirect(rows = []) {
+    const totals = {};
+    for (const line of OU_LINES) {
+        const sides = {};
+        for (const r of rows) {
+            if (r.market_key === 'total_goals' && r.period === 'ft' && !r.team
+                && (r.market === 'Goals Over/Under' || r.market === 'Alternative Total Goals')
+                && r.line === line && (r.name === 'Over' || r.name === 'Under') && !r.suspended) sides[r.name] = r.odds;
+        }
+        if (sides.Over && sides.Under) {
+            const io = 1 / sides.Over, iu = 1 / sides.Under;
+            totals[String(line)] = {
+                implied_over_pct: Math.round(io / (io + iu) * 1000) / 10,
+                implied_under_pct: Math.round(iu / (io + iu) * 1000) / 10,
+                books: 1, best_over: sides.Over, best_under: sides.Under,
+            };
+        }
+    }
+    let btts = null; const bs = {};
+    for (const r of rows) {
+        if (r.market_key === 'both_teams_to_score' && r.period === 'ft'
+            && (r.name === 'Yes' || r.name === 'No') && !r.suspended) bs[r.name] = r.odds;
+    }
+    if (bs.Yes && bs.No) {
+        const iy = 1 / bs.Yes, ino = 1 / bs.No;
+        btts = {
+            implied_yes_pct: Math.round(iy / (iy + ino) * 1000) / 10,
+            implied_no_pct: Math.round(ino / (iy + ino) * 1000) / 10,
+            books: 1, best_yes: bs.Yes, best_no: bs.No,
+        };
+    }
+    return { totals, btts };
+}
+
+async function fetchOddsDirectEvents(codes) {
+    const events = [];
+    const now = Date.now();
+    for (const code of codes) {
+        const cid = OD_COMP[code]; if (!cid) continue;
+        const fixtures = [];
+        for (const [status, strict] of [['scheduled', '&strict=1'], ['finished', '']]) {
+            const rows = await od(`/football/fixtures?competition_id=${cid}&status=${status}&limit=500${strict}`);
+            for (const f of rows) {
+                const t = new Date(f.kickoff).getTime();
+                if (status === 'scheduled' && !(t >= now - 6 * 3600000 && t <= now + 8 * 86400000)) continue;
+                if (status === 'finished' && !(t >= now - 7 * 86400000 && t <= now)) continue;
+                fixtures.push(f);
+            }
+        }
+        for (const f of fixtures) {
+            try {
+                const rows = [];
+                for (const market of ['Total%20Goals', 'Goals%20Over%2FUnder', 'Both%20Teams%20To%20Score']) {
+                    rows.push(...await od(`/football/fixtures/${f.fixture_id}/odds?available=1&market=${market}`));
+                }
+                const { totals, btts } = summarizeOddsDirect(rows);
+                if (Object.keys(totals).length || btts) events.push({
+                    league: code, fixture_id: f.fixture_id, home: f.home_team.name, away: f.away_team.name,
+                    commence: f.kickoff, status: f.status, totals, btts,
+                });
+            } catch (e) { /* one fixture missing prices must not kill odds */ }
+        }
+    }
+    return { generated_at: new Date().toISOString(), source: 'oddsdirect-bet365-live', events };
+}
+
+async function loadOddsDirect(codes) {
+    if (env('ODDS_DIRECT_API_KEY')) {
+        try {
+            const { blobs } = await list({ prefix: OD_CACHE_PATH, limit: 1 });
+            const blob = blobs.find(b => b.pathname === OD_CACHE_PATH);
+            if (blob) {
+                const cached = await (await fetch(blob.url, { cache: 'no-store' })).json();
+                if (Date.now() - new Date(cached.generated_at).getTime() < OD_TTL_MS) return { data: cached, note: 'oddsdirect bet365 cache' };
+            }
+            const fresh = await fetchOddsDirectEvents(codes);
+            await put(OD_CACHE_PATH, JSON.stringify(fresh), { access: 'public', addRandomSuffix: false, allowOverwrite: true, contentType: 'application/json', cacheControlMaxAge: 0 });
+            return { data: fresh, note: 'oddsdirect bet365 live' };
+        } catch (e) { /* fall through to snapshot */ }
+    }
+    if (oddsSnapshot && Date.now() - new Date(oddsSnapshot.generated_at).getTime() < 48 * 3600000) {
+        return { data: oddsSnapshot, note: `oddsdirect bet365 snapshot ${oddsSnapshot.generated_at.slice(0, 10)}` };
+    }
+    return { data: null, note: 'oddsdirect unavailable' };
+}
+
+function findOddsDirect(home, away, kickoffIso, data, status) {
+    if (!data) return null;
+    const t = new Date(kickoffIso).getTime();
+    const ev = (data.events || []).find(e => (!status || e.status === status)
+        && sameTeam(e.home, home) && sameTeam(e.away, away)
+        && Math.abs(new Date(e.commence).getTime() - t) < 6 * 3600 * 1000);
+    if (!ev || (!Object.keys(ev.totals || {}).length && !ev.btts)) return null;
+    return { source: data.source || 'oddsdirect-bet365', fetched_at: data.generated_at, fixture_id: ev.fixture_id, totals: ev.totals, btts: ev.btts };
 }
 
 // ---------- PitchAPI xG (chance quality form) ----------
@@ -521,7 +654,7 @@ function xgLine(name, form) {
 
 // GET /api/health - env presence booleans only, never values
 app.get('/api/health', (req, res) => {
-    const names = ['FOOTBALL_DATA_TOKEN', 'ODDS_API_KEY', 'PITCHAPI_API_KEY', 'BLOB_READ_WRITE_TOKEN',
+    const names = ['FOOTBALL_DATA_TOKEN', 'ODDS_API_KEY', 'ODDS_DIRECT_API_KEY', 'PITCHAPI_API_KEY', 'BLOB_READ_WRITE_TOKEN',
         'AGENTROUTER_API_KEY', 'AGENTROUTER_MODEL', 'GROQ_API_KEY', 'OPENROUTER_API_KEY',
         'DEEPSEEK_API_KEY', 'GEMINI_API_KEY'];
     res.json({
@@ -597,7 +730,9 @@ app.all('/api/sync', async (req, res) => {
         } else {
             oddsNotes.push('ODDS_API_KEY not set: sync ran on form only');
         }
-        const candOdds = candidates.map(m => findOdds(m, oddsCache));
+        const { data: odData, note: odNote } = await loadOddsDirect(oddsCodes);
+        oddsNotes.push(odNote);
+        const candOdds = candidates.map(m => findOddsDirect(m.homeTeam.name, m.awayTeam.name, m.utcDate, odData, 'scheduled') || findOdds(m, oddsCache));
         const { form: xgForm, note: xgNote } = await loadXgForm([...new Set(candidates.map(m => m.competition.code))]);
         const xgMatched = candidates.filter(m => xgLine(m.homeTeam.name, xgForm) && xgLine(m.awayTeam.name, xgForm)).length;
 
@@ -744,6 +879,10 @@ app.all('/api/update-results', async (req, res) => {
         const d = await fd(`/matches?dateFrom=${iso(from)}&dateTo=${iso(to)}&status=FINISHED`);
         const byId = new Map((d.matches || []).map(m => [m.id, m]));
 
+        // Closing bet365 prices for CLV: finished OddsDirect fixtures keep
+        // last pre-match prices. Live env or fresh snapshot, best effort.
+        let closingData = null;
+        try { closingData = (await loadOddsDirect(LEAGUES)).data; } catch (e) { closingData = null; }
         let updated = 0;
         for (const p of pending) {
             const m = byId.get(p.api_id);
@@ -751,6 +890,8 @@ app.all('/api/update-results', async (req, res) => {
             const home = m.score.fullTime.home;
             const away = m.score.fullTime.away;
             const result = settle(p, home, away);
+            const closing = findOddsDirect(p.home_team, p.away_team, p.game_time, closingData, 'finished');
+            if (closing) p.closing_odds = closing;
             Object.assign(p, {
                 actual_home: home,
                 actual_away: away,
@@ -901,5 +1042,5 @@ app.get('/api/stats', async (req, res) => {
     }
 });
 
-app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks, xgLine, loadXgForm };
+app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks, xgLine, loadXgForm, summarizeOddsDirect, findOddsDirect, loadOddsDirect };
 module.exports = app;
