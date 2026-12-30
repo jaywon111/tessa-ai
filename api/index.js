@@ -18,6 +18,9 @@ const FORM_N = 8;   // overall recent matches per team
 const SPLIT_N = 5;  // home-only / away-only recent matches per team
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const DISCLAIMER = 'Tessa is an educational test project, not financial or betting advice. '
+    + 'Probabilities are model estimates, not guarantees; past performance does not predict future results. '
+    + 'Never stake money you cannot afford to lose. 18+ where applicable.';
 
 // Confidence tiers (stricter: high needs 75+)
 // Matches Jay's spec: high >=70, medium 55-69, low 40-54.
@@ -41,44 +44,226 @@ function pickLabel(p) {
 }
 
 
+// ---------- statistical model: form + xG -> expected goals -> probabilities ----------
+// Poisson score matrix with a Dixon-Coles low-score correction. Expected goals
+// (lambda) per team blend recency-weighted, venue-split goals form (shrunk to
+// the league mean) with PitchAPI xG form. The AI and the market are blended in
+// afterwards; neither one alone decides a pick any more.
+const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+function poissonPmf(k, lambda) {
+    let logP = -lambda + k * Math.log(lambda);
+    for (let i = 2; i <= k; i++) logP -= Math.log(i);
+    return Math.exp(logP);
+}
+function modelProbabilities(lambdaHome, lambdaAway) {
+    const rho = -0.08; // Dixon-Coles: lifts 0-0/1-1, trims 1-0/0-1
+    const tau = (h, a) => {
+        if (h === 0 && a === 0) return 1 - lambdaHome * lambdaAway * rho;
+        if (h === 0 && a === 1) return 1 + lambdaHome * rho;
+        if (h === 1 && a === 0) return 1 + lambdaAway * rho;
+        if (h === 1 && a === 1) return 1 - rho;
+        return 1;
+    };
+    let total = 0; const over = { '1.5': 0, '2.5': 0, '3.5': 0 }; let bttsYes = 0;
+    for (let h = 0; h <= 10; h++) for (let a = 0; a <= 10; a++) {
+        const p = poissonPmf(h, lambdaHome) * poissonPmf(a, lambdaAway) * tau(h, a);
+        total += p;
+        for (const line of OU_LINES) if (h + a > line) over[String(line)] += p;
+        if (h > 0 && a > 0) bttsYes += p;
+    }
+    const norm = p => clamp(p / total, 0.01, 0.99);
+    return {
+        over: Object.fromEntries(Object.entries(over).map(([k, v]) => [k, norm(v)])),
+        btts_yes: norm(bttsYes),
+        projected_total: Math.round((lambdaHome + lambdaAway) * 100) / 100,
+    };
+}
+// Recency-weighted team form from finished league matches (prior matches only:
+// callers pass matches before kickoff, so backtests cannot leak the future).
+function computeTeamForm(matches, teamId, asOfIso) {
+    const asOf = asOfIso ? new Date(asOfIso).getTime() : Date.now();
+    const mine = (matches || [])
+        .filter(m => (m.homeTeam.id === teamId || m.awayTeam.id === teamId)
+            && m.score?.fullTime?.home != null && new Date(m.utcDate).getTime() < asOf)
+        .sort((a, b) => new Date(b.utcDate) - new Date(a.utcDate));
+    const gf = m => (m.homeTeam.id === teamId ? m.score.fullTime.home : m.score.fullTime.away);
+    const ga = m => (m.homeTeam.id === teamId ? m.score.fullTime.away : m.score.fullTime.home);
+    const tot = m => m.score.fullTime.home + m.score.fullTime.away;
+    // 45-day half-life: last month counts about twice a match from 3 months ago.
+    const weight = m => Math.pow(0.5, Math.max(0, asOf - new Date(m.utcDate).getTime()) / (45 * 86400000));
+    const wAvg = (arr, f) => {
+        const w = arr.reduce((s, m) => s + weight(m), 0);
+        return w ? arr.reduce((s, m) => s + weight(m) * f(m), 0) / w : null;
+    };
+    const last = mine.slice(0, FORM_N);
+    const homeOnly = mine.filter(m => m.homeTeam.id === teamId).slice(0, SPLIT_N);
+    const awayOnly = mine.filter(m => m.homeTeam.id !== teamId).slice(0, SPLIT_N);
+    const rate = (arr, pred) => (arr.length ? `${arr.filter(pred).length}/${arr.length}` : 'n/a');
+    const f2 = n => (n == null ? 'n/a' : n.toFixed(2));
+    return {
+        n: last.length, season_n: mine.length,
+        gf: f2(wAvg(last, gf)), ga: f2(wAvg(last, ga)),
+        gf_raw: wAvg(mine.slice(0, 12), gf), ga_raw: wAvg(mine.slice(0, 12), ga),
+        o15: rate(last, m => tot(m) > 1.5), o25: rate(last, m => tot(m) > 2.5),
+        o35: rate(last, m => tot(m) > 3.5), btts: rate(last, m => gf(m) > 0 && ga(m) > 0),
+        homeN: homeOnly.length, homeGf: f2(wAvg(homeOnly, gf)), homeGa: f2(wAvg(homeOnly, ga)),
+        home_gf_raw: wAvg(homeOnly, gf), home_ga_raw: wAvg(homeOnly, ga),
+        awayN: awayOnly.length, awayGf: f2(wAvg(awayOnly, gf)), awayGa: f2(wAvg(awayOnly, ga)),
+        away_gf_raw: wAvg(awayOnly, gf), away_ga_raw: wAvg(awayOnly, ga),
+        rest_days: mine.length ? Math.round((asOf - new Date(mine[0].utcDate).getTime()) / 86400000) : null,
+        rows: last.map(m => `${m.homeTeam.id === teamId ? 'H' : 'A'} ${gf(m)}-${ga(m)}`).join('; '),
+    };
+}
+function leagueAverages(matches, asOfIso) {
+    const asOf = asOfIso ? new Date(asOfIso).getTime() : Date.now();
+    const fin = (matches || []).filter(m => m.score?.fullTime?.home != null && new Date(m.utcDate).getTime() < asOf);
+    if (!fin.length) return { home: 1.45, away: 1.15, team: 1.3, n: 0 };
+    const home = fin.reduce((s, m) => s + m.score.fullTime.home, 0) / fin.length;
+    const away = fin.reduce((s, m) => s + m.score.fullTime.away, 0) / fin.length;
+    return { home, away, team: (home + away) / 2, n: fin.length };
+}
+// Weighted xG form for one team (newest match weighs most).
+function xgTeam(name, form) {
+    if (!form?.teams) return null;
+    const key = Object.keys(form.teams).find(k => sameTeam(k, name));
+    const ms = key ? [...form.teams[key].matches].sort((a, b) => String(a.date).localeCompare(String(b.date))) : [];
+    if (!ms.length) return null;
+    const w = ms.map((_, i) => Math.pow(0.85, ms.length - 1 - i));
+    const avg = f => ms.reduce((s, m, i) => s + w[i] * f(m), 0) / w.reduce((a, b) => a + b, 0);
+    return {
+        n: ms.length, xg_for: avg(m => m.xg_for), xg_against: avg(m => m.xg_against),
+        shots: avg(m => m.shots), big_chances: avg(m => m.big_chances),
+    };
+}
+function buildMatchModel(match, finishedMatches, xgForm) {
+    const code = match.competition?.code;
+    const avg = leagueAverages(finishedMatches, match.utcDate);
+    const homeForm = computeTeamForm(finishedMatches, match.homeTeam.id, match.utcDate);
+    const awayForm = computeTeamForm(finishedMatches, match.awayTeam.id, match.utcDate);
+    // Shrink small samples toward the league mean (k = 4 phantom average matches).
+    const shrink = (val, n, mean) => (val == null ? mean : (val * Math.min(n, 12) + mean * 4) / (Math.min(n, 12) + 4));
+    const blendVenue = (venueVal, venueN, overallVal, overallN, mean) =>
+        0.6 * shrink(venueVal, venueN, mean) + 0.4 * shrink(overallVal, overallN, mean);
+    const hAtt = blendVenue(homeForm.home_gf_raw, homeForm.homeN, homeForm.gf_raw, homeForm.season_n, avg.home) / avg.team;
+    const hDef = blendVenue(homeForm.home_ga_raw, homeForm.homeN, homeForm.ga_raw, homeForm.season_n, avg.away) / avg.team;
+    const aAtt = blendVenue(awayForm.away_gf_raw, awayForm.awayN, awayForm.gf_raw, awayForm.season_n, avg.away) / avg.team;
+    const aDef = blendVenue(awayForm.away_ga_raw, awayForm.awayN, awayForm.ga_raw, awayForm.season_n, avg.home) / avg.team;
+    let lambdaHome = avg.home * clamp(hAtt, 0.55, 1.8) * clamp(aDef, 0.55, 1.8);
+    let lambdaAway = avg.away * clamp(aAtt, 0.55, 1.8) * clamp(hDef, 0.55, 1.8);
+    const xh = xgTeam(match.homeTeam.name, xgForm);
+    const xa = xgTeam(match.awayTeam.name, xgForm);
+    let xgWeight = 0;
+    if (xh && xa) {
+        xgWeight = 0.55;
+        lambdaHome = (1 - xgWeight) * lambdaHome + xgWeight * ((xh.xg_for + xa.xg_against) / 2) * 1.08;
+        lambdaAway = (1 - xgWeight) * lambdaAway + xgWeight * ((xa.xg_for + xh.xg_against) / 2) * 0.92;
+    } else if (xh || xa) {
+        xgWeight = 0.3;
+        if (xh) lambdaHome = 0.7 * lambdaHome + 0.3 * xh.xg_for * 1.08;
+        if (xa) lambdaAway = 0.7 * lambdaAway + 0.3 * xa.xg_for * 0.92;
+    }
+    // Short rest (<4 days) trims expected goals slightly; long rest is neutral.
+    if (homeForm.rest_days != null && homeForm.rest_days < 4) lambdaHome *= 0.97;
+    if (awayForm.rest_days != null && awayForm.rest_days < 4) lambdaAway *= 0.97;
+    lambdaHome = clamp(lambdaHome, 0.25, 3.6);
+    lambdaAway = clamp(lambdaAway, 0.2, 3.4);
+    const quality = clamp(
+        0.45 * Math.min(1, Math.min(homeForm.season_n, awayForm.season_n) / 10)
+        + 0.35 * (xh && xa ? 1 : (xh || xa) ? 0.5 : 0)
+        + 0.2 * Math.min(1, avg.n / 60), 0, 1);
+    return {
+        league: code, lambda_home: Math.round(lambdaHome * 100) / 100,
+        lambda_away: Math.round(lambdaAway * 100) / 100,
+        probabilities: modelProbabilities(lambdaHome, lambdaAway),
+        home_form: homeForm, away_form: awayForm, home_xg: xh, away_xg: xa,
+        xg_weight: xgWeight, data_quality: Math.round(quality * 100) / 100,
+        league_avg_total: Math.round((avg.home + avg.away) * 100) / 100,
+    };
+}
+// Blend stats / market / AI probabilities for one side (all 0-1, same side).
+function blendProbability({ stats = null, market = null, ai = null, quality = 0.7 }) {
+    const parts = [];
+    if (stats != null) parts.push([stats, 0.45]);
+    if (market != null) parts.push([market, 0.35]);
+    if (ai != null) parts.push([ai, 0.2]);
+    if (!parts.length) return null;
+    const wSum = parts.reduce((s, [, w]) => s + w, 0);
+    let p = parts.reduce((s, [v, w]) => s + v * w, 0) / wSum;
+    // Thin data shrinks toward a coin flip instead of pretending certainty.
+    p = 0.5 + (p - 0.5) * (0.82 + 0.18 * clamp(quality, 0, 1));
+    return clamp(p, 0.02, 0.98);
+}
+// Calibration from settled picks: nudge a probability toward what actually
+// happened in its confidence bucket, weighted by how much history exists.
+function calibrateProbability(p, settled) {
+    if (p == null || !settled?.length) return p;
+    const pct = p * 100;
+    const bucket = settled.filter(g => g.confidence_score != null
+        && Math.abs(g.confidence_score - pct) <= 10 && (g.result === 'won' || g.result === 'lost'));
+    if (bucket.length < 20) return p;
+    const predicted = bucket.reduce((s, g) => s + g.confidence_score, 0) / bucket.length / 100;
+    const actual = bucket.filter(g => g.result === 'won').length / bucket.length;
+    const weight = Math.min(0.5, bucket.length / (bucket.length + 40));
+    return clamp(p + (actual - predicted) * weight, 0.02, 0.98);
+}
+
 // ---------- best-pick mode ----------
-// One pick per fixture. Model probability = confidence_score. Where book odds
-// exist for that exact line/side, edge is real: model prob shrunk halfway to
-// the no-vig market prob (raw AI confidence is overconfident), compared with
-// best available price. Where no book odds exist (most 1.5/3.5/BTTS), edge is
-// null and we only show fair odds (1/p) - never invent a book price.
+// One pick per fixture. New picks store a blended probability (stats model +
+// market + AI, calibrated on settled history). Old picks only have AI
+// confidence, shrunk halfway to the no-vig market prob as before. Edge uses
+// the latest known price for pending picks and the pick-time price once
+// settled, so backtest ROI stays honest. No book price is ever invented.
 const r2 = n => Math.round(n * 100) / 100;
+// Price + no-vig implied % for one pick side inside an odds object.
+function oddsSide(o, market, line, pick) {
+    if (!o) return null;
+    if (market === 'BTTS') {
+        const b = o.btts; if (!b) return null;
+        return { price: pick === 'Yes' ? b.best_yes : b.best_no,
+                 imp: pick === 'Yes' ? b.implied_yes_pct : b.implied_no_pct };
+    }
+    const t = o.totals?.[String(line ?? DEFAULT_LINE)]; if (!t) return null;
+    return { price: pick === 'Over' ? t.best_over : t.best_under,
+             imp: pick === 'Over' ? t.implied_over_pct : t.implied_under_pct };
+}
 function enrichPick(p) {
     const conf = p.confidence_score != null ? p.confidence_score : null;
-    const prob = conf != null ? conf / 100 : null;
-    let bookOdds = null, marketProb = null, closingOdds = null;
-    const sideOf = (o) => {
-        if (!o) return null;
-        if (p.market === 'BTTS') {
-            const b = o.btts; if (!b) return null;
-            return { price: p.pick === 'Yes' ? b.best_yes : b.best_no,
-                     imp: p.pick === 'Yes' ? b.implied_yes_pct : b.implied_no_pct };
-        }
-        const t = o.totals?.[String(p.line ?? DEFAULT_LINE)]; if (!t) return null;
-        return { price: p.pick === 'Over' ? t.best_over : t.best_under,
-                 imp: p.pick === 'Over' ? t.implied_over_pct : t.implied_under_pct };
-    };
+    const blended = p.blended_probability != null ? p.blended_probability / 100 : null;
+    const prob = blended != null ? blended : (conf != null ? conf / 100 : null);
+    const sideOf = o => oddsSide(o, p.market, p.line, p.pick);
     const side = sideOf(p.odds);
-    if (side) { bookOdds = side.price; if (side.imp != null) marketProb = side.imp / 100; }
+    const bookOdds = side?.price || null;
+    const marketProb = side?.imp != null ? side.imp / 100 : null;
+    const latestSide = sideOf(p.latest_odds);
+    const currentOdds = latestSide?.price || bookOdds;
+    const currentMarketProb = latestSide?.imp != null ? latestSide.imp / 100 : marketProb;
     const closingSide = sideOf(p.closing_odds);
-    if (closingSide) closingOdds = closingSide.price;
+    const closingOdds = closingSide?.price || null;
+    // Odds movement: no-vig implied % now vs at pick time. Positive = market
+    // moved toward this pick (steam); negative = market drifting away.
+    const movementPp = (currentMarketProb != null && marketProb != null && p.latest_odds)
+        ? r2((currentMarketProb - marketProb) * 100) : (p.odds_movement?.implied_pp ?? null);
+    const settled = p.result && p.result !== 'pending';
+    const priceForEdge = settled ? bookOdds : currentOdds;
     let adjProb = null, edgePct = null, evPct = null, score = -Infinity;
     if (prob != null) {
-        adjProb = marketProb != null ? (prob + marketProb) / 2 : 0.5 + (prob - 0.5) * 0.7;
-        if (bookOdds) {
-            edgePct = r2((adjProb - 1 / bookOdds) * 100);
-            evPct = r2((adjProb * bookOdds - 1) * 100);
+        adjProb = blended != null ? prob
+            : marketProb != null ? (prob + marketProb) / 2 : 0.5 + (prob - 0.5) * 0.7;
+        if (priceForEdge) {
+            edgePct = r2((adjProb - 1 / priceForEdge) * 100);
+            evPct = r2((adjProb * priceForEdge - 1) * 100);
             score = evPct;
         } else {
             score = r2((adjProb - 0.5) * 40); // confidence-only score, discounted
         }
+        // Market moving toward the pick adds a little; drifting away subtracts.
+        if (!settled && movementPp != null) score = r2(score + clamp(movementPp, -3, 3) * 0.5);
+        const quality = p.signals?.data_quality;
+        if (quality != null && quality < 0.4) score = r2(score - 2);
     }
-    const verdict = (conf != null && conf >= 55 && score >= 2) ? 'pick' : 'pass';
+    // Stricter bar: with a real price need real edge; without one need 62%+.
+    const verdict = (conf != null && conf >= 55 && score >= 2
+        && (priceForEdge ? edgePct >= 1.5 : conf >= 62)) ? 'pick' : 'pass';
     const pickTier = verdict === 'pass' ? 'pass'
         : (score >= 10 && conf >= 65) ? 'elite'
         : score >= 5 ? 'strong' : 'lean';
@@ -88,11 +273,18 @@ function enrichPick(p) {
         adjusted_probability: adjProb != null ? r2(adjProb * 100) : null,
         fair_odds: prob ? r2(1 / prob) : null,
         book_odds: bookOdds || null,
+        current_book_odds: currentOdds || null,
         book_implied_pct: bookOdds ? r2(100 / bookOdds) : null,
         market_probability: marketProb != null ? r2(marketProb * 100) : null,
+        current_market_probability: currentMarketProb != null ? r2(currentMarketProb * 100) : null,
+        odds_movement_pp: movementPp,
+        odds_movement_label: movementPp == null ? null
+            : movementPp >= 2 ? 'market steaming toward pick'
+            : movementPp <= -2 ? 'market drifting away'
+            : 'market broadly stable',
         edge_pct: edgePct,
         ev_pct: evPct,
-        book_source: p.odds?.source || null,
+        book_source: (p.latest_odds || p.odds)?.source || null,
         closing_odds: closingOdds || null,
         // CLV: pick-time price vs closing price. Positive means Tessa beat the close.
         clv_pct: (bookOdds && closingOdds) ? r2((bookOdds / closingOdds - 1) * 100) : null,
@@ -141,6 +333,22 @@ async function savePicks(picks) {
         allowOverwrite: true,
         contentType: 'application/json',
         cacheControlMaxAge: 0,
+    });
+}
+
+async function loadBlobJson(path, fallback) {
+    try {
+        const { blobs } = await list({ prefix: path, limit: 1 });
+        const blob = blobs.find(b => b.pathname === path);
+        if (!blob) return fallback;
+        const r = await fetch(blob.url, { cache: 'no-store' });
+        return r.ok ? await r.json() : fallback;
+    } catch (e) { return fallback; }
+}
+async function saveBlobJson(path, data) {
+    await put(path, JSON.stringify(data), {
+        access: 'public', addRandomSuffix: false, allowOverwrite: true,
+        contentType: 'application/json', cacheControlMaxAge: 0,
     });
 }
 
@@ -567,6 +775,66 @@ function findOddsDirect(home, away, kickoffIso, data, status) {
     return { source: data.source || 'oddsdirect-bet365', fetched_at: data.generated_at, fixture_id: ev.fixture_id, totals: ev.totals, btts: ev.btts };
 }
 
+// ---------- odds movement history ----------
+// Every sync snapshots current bet365 prices per fixture into blob history.
+// Movement = no-vig implied % now vs first seen / pick time. OddsDirect free
+// Trial has no price-history endpoint, so Tessa builds its own from now on.
+const ODDS_HISTORY_PATH = 'tessa/odds-history.json';
+function oddsHistoryKey(ev) {
+    return ev.fixture_id ? `od:${ev.fixture_id}`
+        : `${normName(ev.home)}|${normName(ev.away)}|${String(ev.commence).slice(0, 10)}`;
+}
+function recordOddsHistory(history, data) {
+    if (!data?.events?.length) return { history: history || { fixtures: {} }, recorded: 0 };
+    const out = history?.fixtures ? history : { fixtures: {} };
+    let recorded = 0;
+    const cutoff = Date.now() - 7 * 86400000;
+    for (const [k, v] of Object.entries(out.fixtures)) {
+        if (new Date(v.commence).getTime() < cutoff) delete out.fixtures[k];
+    }
+    for (const ev of data.events) {
+        if (ev.status !== 'scheduled') continue;
+        const key = oddsHistoryKey(ev);
+        const entry = out.fixtures[key] || { home: ev.home, away: ev.away, commence: ev.commence, snapshots: [] };
+        const snap = { at: data.generated_at || new Date().toISOString(), totals: ev.totals || {}, btts: ev.btts || null };
+        const last = entry.snapshots[entry.snapshots.length - 1];
+        const changed = !last || JSON.stringify(last.totals) !== JSON.stringify(snap.totals)
+            || JSON.stringify(last.btts) !== JSON.stringify(snap.btts);
+        const stale = last && Date.now() - new Date(last.at).getTime() > 3600000;
+        if (changed || stale) { entry.snapshots.push(snap); recorded++; }
+        entry.snapshots = entry.snapshots.slice(-24);
+        out.fixtures[key] = entry;
+    }
+    return { history: out, recorded };
+}
+// Refresh latest odds + movement on pending future picks. Pick-time odds in
+// p.odds are never overwritten, so ROI/CLV backtests stay honest.
+function updatePendingOdds(picks, data, history) {
+    if (!data) return 0;
+    let updated = 0;
+    for (const p of picks) {
+        if (p.result !== 'pending' || new Date(p.game_time).getTime() < Date.now()) continue;
+        const latest = findOddsDirect(p.home_team, p.away_team, p.game_time, data, 'scheduled');
+        if (!latest) continue;
+        const before = oddsSide(p.odds, p.market, p.line, p.pick);
+        const nowSide = oddsSide(latest, p.market, p.line, p.pick);
+        let firstImp = null;
+        const entry = history?.fixtures?.[oddsHistoryKey({ fixture_id: latest.fixture_id, home: p.home_team, away: p.away_team, commence: p.game_time })];
+        if (entry?.snapshots?.length) {
+            firstImp = oddsSide(entry.snapshots[0], p.market, p.line, p.pick)?.imp ?? null;
+        }
+        p.latest_odds = latest;
+        p.odds_movement = {
+            implied_pp: (before?.imp != null && nowSide?.imp != null) ? r2(nowSide.imp - before.imp) : null,
+            since_first_pp: (firstImp != null && nowSide?.imp != null) ? r2(nowSide.imp - firstImp) : null,
+            snapshots: entry?.snapshots?.length || 0,
+            updated_at: new Date().toISOString(),
+        };
+        updated++;
+    }
+    return updated;
+}
+
 // ---------- PitchAPI xG (chance quality form) ----------
 // Live when PITCHAPI_API_KEY is set in Vercel env (free tier 15k/day, header X-API-KEY).
 // Otherwise falls back to the committed snapshot api/xg-form.json (refreshed via the
@@ -674,7 +942,7 @@ app.get('/api/games', async (req, res) => {
             .sort((a, b) => new Date(a.game_time) - new Date(b.game_time))
             .map(enrichPick);
         const best_picks = markBestPicks(games);
-        res.json({ games, best_picks, mode: 'best-pick' });
+        res.json({ games, best_picks, mode: 'best-pick', disclaimer: DISCLAIMER });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -705,13 +973,31 @@ app.all('/api/sync', async (req, res) => {
             .sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate))
             .slice(0, MAX_GAMES);
 
-        if (candidates.length === 0) return res.json({ success: true, processed: 0, added: 0, message: 'no new upcoming games in supported leagues' });
+        if (candidates.length === 0) {
+            // No new fixtures: still refresh odds movement on pending picks.
+            const pendingCodes = [...new Set(existing
+                .filter(x => x.result === 'pending' && new Date(x.game_time) > new Date())
+                .map(x => String(x.sport || '').replace('soccer_', '')))].filter(c => LEAGUES.includes(c));
+            const { data: odOnly, note: odOnlyNote } = await loadOddsDirect(pendingCodes.length ? pendingCodes : LEAGUES);
+            const hist = await loadBlobJson(ODDS_HISTORY_PATH, { fixtures: {} });
+            const rec = recordOddsHistory(hist, odOnly);
+            const moved = updatePendingOdds(existing, odOnly, rec.history);
+            if (rec.recorded) await saveBlobJson(ODDS_HISTORY_PATH, rec.history);
+            if (moved) await savePicks(existing);
+            return res.json({ success: true, processed: 0, added: 0, odds_movement_updated: moved,
+                odds_history_recorded: rec.recorded, odds_note: odOnlyNote,
+                message: 'no new upcoming games; odds movement refreshed' });
+        }
 
         // Bookmaker odds: fetch only leagues whose cache is older than 24h, capped per run.
         const oddsCache = await loadOddsCache();
         const oddsNotes = [];
         let oddsRequests = 0, oddsFetched = 0;
-        const oddsCodes = [...new Set(candidates.map(m => m.competition.code))].filter(c => ODDS_SPORT[c]);
+        const pendingCodes = existing
+            .filter(x => x.result === 'pending' && new Date(x.game_time) > new Date())
+            .map(x => String(x.sport || '').replace('soccer_', ''));
+        const oddsCodes = [...new Set([...candidates.map(m => m.competition.code), ...pendingCodes])]
+            .filter(c => ODDS_SPORT[c]);
         if (process.env.ODDS_API_KEY) {
             for (const code of oddsCodes) {
                 const key = ODDS_SPORT[code];
@@ -733,6 +1019,10 @@ app.all('/api/sync', async (req, res) => {
         const { data: odData, note: odNote } = await loadOddsDirect(oddsCodes);
         oddsNotes.push(odNote);
         const candOdds = candidates.map(m => findOddsDirect(m.homeTeam.name, m.awayTeam.name, m.utcDate, odData, 'scheduled') || findOdds(m, oddsCache));
+        const oddsHist = await loadBlobJson(ODDS_HISTORY_PATH, { fixtures: {} });
+        const histRec = recordOddsHistory(oddsHist, odData);
+        const movementUpdated = updatePendingOdds(existing, odData, histRec.history);
+        if (histRec.recorded) await saveBlobJson(ODDS_HISTORY_PATH, histRec.history);
         const { form: xgForm, note: xgNote } = await loadXgForm([...new Set(candidates.map(m => m.competition.code))]);
         const xgMatched = candidates.filter(m => xgLine(m.homeTeam.name, xgForm) && xgLine(m.awayTeam.name, xgForm)).length;
 
@@ -744,57 +1034,27 @@ app.all('/api/sync', async (req, res) => {
             finished[code] = (d.matches || []).filter(m => m.score?.fullTime?.home != null);
         }
 
-        // Per-team form: recent goals scored/conceded, home-only and away-only splits, and market hit rates.
-        const teamForm = (code, teamId) => {
-            const side = m => m.homeTeam.id === teamId;
-            const gf = m => (side(m) ? m.score.fullTime.home : m.score.fullTime.away);
-            const ga = m => (side(m) ? m.score.fullTime.away : m.score.fullTime.home);
-            const tot = m => m.score.fullTime.home + m.score.fullTime.away;
-            const avg = (arr, f) => (arr.length ? (arr.reduce((s, m) => s + f(m), 0) / arr.length).toFixed(2) : 'n/a');
-            const rate = (arr, pred) => (arr.length ? `${arr.filter(pred).length}/${arr.length}` : 'n/a');
-
-            const all = finished[code]
-                .filter(m => m.homeTeam.id === teamId || m.awayTeam.id === teamId)
-                .sort((a, b) => new Date(b.utcDate) - new Date(a.utcDate));
-            const last = all.slice(0, FORM_N);
-            const homeOnly = all.filter(side).slice(0, SPLIT_N);
-            const awayOnly = all.filter(m => !side(m)).slice(0, SPLIT_N);
-
-            return {
-                n: last.length,
-                gf: avg(last, gf),
-                ga: avg(last, ga),
-                o15: rate(last, m => tot(m) > 1.5),
-                o25: rate(last, m => tot(m) > 2.5),
-                o35: rate(last, m => tot(m) > 3.5),
-                btts: rate(last, m => gf(m) > 0 && ga(m) > 0),
-                homeN: homeOnly.length,
-                homeGf: avg(homeOnly, gf),
-                homeGa: avg(homeOnly, ga),
-                awayN: awayOnly.length,
-                awayGf: avg(awayOnly, gf),
-                awayGa: avg(awayOnly, ga),
-                rows: last.map(m => `${side(m) ? 'H' : 'A'} ${gf(m)}-${ga(m)}`).join('; '),
-            };
-        };
-
+        // Statistical model per candidate: recency-weighted venue form + xG
+        // -> expected goals -> Poisson probabilities for every line/BTTS.
+        const models = candidates.map(m => buildMatchModel(m, finished[m.competition.code] || [], xgForm));
         const describe = (name, f) =>
-            `${name}: last${f.n} goals for/against avg ${f.gf}/${f.ga}; ` +
+            `${name}: last${f.n} weighted goals for/against avg ${f.gf}/${f.ga}; ` +
             `over1.5 ${f.o15}, over2.5 ${f.o25}, over3.5 ${f.o35}, BTTS ${f.btts}; ` +
             `HOME-only last${f.homeN} gf/ga ${f.homeGf}/${f.homeGa}; ` +
             `AWAY-only last${f.awayN} gf/ga ${f.awayGf}/${f.awayGa}; ` +
+            `rest ${f.rest_days ?? 'n/a'} days; ` +
             `recent (newest first, H/A own-team view): ${f.rows || 'none'}`;
-
+        const pct = p => `${Math.round(p * 100)}%`;
         const table = candidates.map((m, i) => {
-            const h = teamForm(m.competition.code, m.homeTeam.id);
-            const a = teamForm(m.competition.code, m.awayTeam.id);
+            const model = models[i];
             const xh = xgLine(m.homeTeam.name, xgForm), xa = xgLine(m.awayTeam.name, xgForm);
-            return `#${i + 1} ${m.competition.code} ${m.homeTeam.name} vs ${m.awayTeam.name} (kickoff ${m.utcDate})\n  ${describe('HOME ' + m.homeTeam.name, h)}${xh ? `\n  HOME ${xh}` : ''}\n  ${describe('AWAY ' + m.awayTeam.name, a)}${xa ? `\n  AWAY ${xa}` : ''}\n  ${oddsLine(candOdds[i])}`;
+            const mp = model.probabilities;
+            return `#${i + 1} ${m.competition.code} ${m.homeTeam.name} vs ${m.awayTeam.name} (kickoff ${m.utcDate})\n  ${describe('HOME ' + m.homeTeam.name, model.home_form)}${xh ? `\n  HOME ${xh}` : ''}\n  ${describe('AWAY ' + m.awayTeam.name, model.away_form)}${xa ? `\n  AWAY ${xa}` : ''}\n  Stats model (form+xG Poisson): expected goals ${model.lambda_home}-${model.lambda_away} (total ${mp.projected_total}, league avg ${model.league_avg_total}); P(over1.5)=${pct(mp.over['1.5'])}, P(over2.5)=${pct(mp.over['2.5'])}, P(over3.5)=${pct(mp.over['3.5'])}, P(BTTS yes)=${pct(mp.btts_yes)}; data quality ${model.data_quality}\n  ${oddsLine(candOdds[i])}`;
         }).join('\n');
 
         const prompt = `You are a football betting analyst. For each match, grade ALL THREE over/under lines separately: 1.5, 2.5 and 3.5 goals (full time). For each line, choose Over or Under and give your own confidence for THAT line. Lines can disagree (e.g. Over 1.5 with Under 3.5). Also give a BTTS (both teams to score) Yes or No pick for every match.
 
-Confidence (0-100) is your calibrated probability that that specific pick wins. Use 70+ only when the stats clearly agree. 55-69 is a moderate edge. 40-54 is a weak edge. Below 40 means no real edge. Samples are small (5-8 matches), so be conservative. Use the home-only and away-only splits when the match venue matters. xG lines, when given, measure chance quality created/conceded and are a cleaner strength signal than goals alone: a team scoring above its xG is likely to cool off, and one creating high xG without scoring is due goals. Weigh xG against goals form, do not double count them. Bookmaker odds, when given, are the market's own probability (vig removed) for each line: weigh them against form, lean toward the market unless the form edge is strong.
+Confidence (0-100) is your calibrated probability that that specific pick wins. Use 70+ only when the stats clearly agree. 55-69 is a moderate edge. 40-54 is a weak edge. Below 40 means no real edge. Samples are small (5-8 matches), so be conservative. Use the home-only and away-only splits when the match venue matters. xG lines, when given, measure chance quality created/conceded and are a cleaner strength signal than goals alone: a team scoring above its xG is likely to cool off, and one creating high xG without scoring is due goals. Weigh xG against goals form, do not double count them. Bookmaker odds, when given, are the market's own probability (vig removed) for each line: weigh them against form, lean toward the market unless the form edge is strong. The stats model line is a Poisson model from weighted form and xG; your confidence will be blended with it and the market afterwards, so give your honest independent probability, do not just copy the model or the market.
 reasoning is REQUIRED for every line: one sentence citing the specific numbers behind that line's pick.
 
 Return ONLY a JSON array, one object per match, in order:
@@ -829,18 +1089,54 @@ ${table}`;
                 created_at: new Date().toISOString(),
                 odds: candOdds[i],
             };
+            const model = models[i];
+            const settledHistory = existing.filter(x => x.is_resolved && (x.result === 'won' || x.result === 'lost'));
             const push = (market, line, v) => {
-                const conf = Math.max(0, Math.min(100, Math.round(Number(v.confidence) || 0)));
+                const aiConf = clamp(Math.round(Number(v.confidence) || 0), 0, 100);
+                // Probabilities for the positive side (Over / BTTS Yes), then
+                // blend stats + market + AI and let the blend choose the side.
+                const positive = market === 'BTTS' ? 'Yes' : 'Over';
+                const negative = market === 'BTTS' ? 'No' : 'Under';
+                const statsP = market === 'BTTS' ? model.probabilities.btts_yes
+                    : model.probabilities.over[String(line)];
+                const marketSide = oddsSide(candOdds[i], market, line, positive);
+                const marketP = marketSide?.imp != null ? marketSide.imp / 100 : null;
+                const aiP = v.pick === positive ? aiConf / 100 : 1 - aiConf / 100;
+                let blendedP = blendProbability({ stats: statsP, market: marketP, ai: aiP, quality: model.data_quality });
+                blendedP = calibrateProbability(blendedP, settledHistory);
+                const pick = blendedP >= 0.5 ? positive : negative;
+                const chosenP = pick === positive ? blendedP : 1 - blendedP;
+                const conf = clamp(Math.round(chosenP * 100), 0, 88);
+                const signals = {
+                    lambda_home: model.lambda_home, lambda_away: model.lambda_away,
+                    projected_total: model.probabilities.projected_total,
+                    league_avg_total: model.league_avg_total,
+                    stats_probability: r2((pick === positive ? statsP : 1 - statsP) * 100),
+                    market_probability: marketP == null ? null : r2((pick === positive ? marketP : 1 - marketP) * 100),
+                    ai_pick: v.pick, ai_confidence: aiConf,
+                    ai_probability: r2((pick === positive ? aiP : 1 - aiP) * 100),
+                    xg_weight: model.xg_weight, data_quality: model.data_quality,
+                    home_rest_days: model.home_form.rest_days, away_rest_days: model.away_form.rest_days,
+                    home_xg_for: model.home_xg ? r2(model.home_xg.xg_for) : null,
+                    away_xg_for: model.away_xg ? r2(model.away_xg.xg_for) : null,
+                    flipped_vs_ai: pick !== v.pick,
+                };
+                const modelNote = `Model: xG/form expected goals ${model.lambda_home}-${model.lambda_away}, `
+                    + `stats ${signals.stats_probability}%${signals.market_probability != null ? `, market ${signals.market_probability}%` : ''}, `
+                    + `AI ${signals.ai_probability}% -> blended ${r2(chosenP * 100)}%.`;
                 picks.push(normalizePick({
                     ...base,
+                    projected: model.probabilities.projected_total,
                     id: market === 'BTTS' ? `${m.id}-BTTS` : `${m.id}-OU-${line}`,
                     market,
                     line,
-                    pick: v.pick,
+                    pick,
                     confidence_score: conf,
                     confidence: tier(conf),
-                    margin: projected && line != null ? Math.abs(projected - line) : null,
-                    reasoning: [String(v.reasoning).trim()],
+                    blended_probability: r2(chosenP * 100),
+                    signals,
+                    margin: line != null ? Math.abs(model.probabilities.projected_total - line) : null,
+                    reasoning: [String(v.reasoning).trim(), modelNote],
                 }));
                 added++;
             };
@@ -859,7 +1155,7 @@ ${table}`;
         });
 
         await savePicks(picks);
-        res.json({ success: true, candidates: candidates.length, added, skipped_invalid, lines: OU_LINES, ai: { provider: aiProvider, fallback_errors: aiErrors }, odds: { requests: oddsRequests, fetched: oddsFetched, matched: candOdds.filter(Boolean).length, notes: oddsNotes }, xg: { matched: xgMatched, note: xgNote } });
+        res.json({ success: true, candidates: candidates.length, added, skipped_invalid, lines: OU_LINES, ai: { provider: aiProvider, fallback_errors: aiErrors }, odds: { requests: oddsRequests, fetched: oddsFetched, matched: candOdds.filter(Boolean).length, notes: oddsNotes, movement_updated: movementUpdated, history_recorded: histRec.recorded }, xg: { matched: xgMatched, note: xgNote }, model: { type: 'poisson-form-xg-market-ai-blend', avg_data_quality: models.length ? r2(models.reduce((s2, m2) => s2 + m2.data_quality, 0) / models.length) : null }, disclaimer: DISCLAIMER });
     } catch (err) {
         console.error('sync error', err);
         res.status(500).json({ error: err.message });
@@ -917,6 +1213,81 @@ function watDateKey(iso) {
 function watLabel(dateKey) {
     return new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', weekday: 'short', day: 'numeric', month: 'short' })
         .format(new Date(`${dateKey}T12:00:00Z`));
+}
+
+// Backtest over settled picks: probability quality (Brier, log loss,
+// calibration error), flat-1u ROI at pick-time prices, max drawdown and CLV.
+// Best-pick selection is recomputed from stored pick-time data, so this is a
+// historical simulation, not proof of future profit.
+function computeBacktest(all) {
+    const settled = all.filter(g => g.is_resolved && g.result !== 'push')
+        .map(enrichPick).sort((a, b) => new Date(a.game_time) - new Date(b.game_time));
+    const byFix = new Map();
+    for (const g of settled) {
+        const k = String(g.api_id ?? g.id);
+        if (!byFix.has(k)) byFix.set(k, []);
+        byFix.get(k).push(g);
+    }
+    const best = [];
+    for (const group of byFix.values()) {
+        const top = [...group].sort((a, b) => (b.value_score ?? -999) - (a.value_score ?? -999))[0];
+        if (top && top.verdict === 'pick') best.push(top);
+    }
+    best.sort((a, b) => new Date(a.game_time) - new Date(b.game_time));
+    const metrics = rows => {
+        const n = rows.length;
+        const wins = rows.filter(g => g.result === 'won').length;
+        let brier = 0, logLoss = 0, scored = 0, profit = 0, priced = 0;
+        let cum = 0, peak = 0, maxDd = 0;
+        for (const g of rows) {
+            const p = clamp((g.adjusted_probability ?? g.model_probability ?? 50) / 100, 0.01, 0.99);
+            const y = g.result === 'won' ? 1 : 0;
+            brier += (p - y) ** 2;
+            logLoss += -(y * Math.log(p) + (1 - y) * Math.log(1 - p));
+            scored++;
+            if (g.book_odds) {
+                const delta = y ? g.book_odds - 1 : -1;
+                profit += delta; priced++; cum += delta;
+                peak = Math.max(peak, cum); maxDd = Math.max(maxDd, peak - cum);
+            }
+        }
+        const clvRows = rows.filter(g => g.clv_pct != null);
+        return {
+            n, wins, losses: n - wins,
+            win_rate_pct: n ? r2((wins / n) * 100) : null,
+            brier: scored ? Math.round((brier / scored) * 10000) / 10000 : null,
+            log_loss: scored ? Math.round((logLoss / scored) * 10000) / 10000 : null,
+            book_roi_pct: priced ? r2((profit / priced) * 100) : null,
+            book_n: priced, profit_units: r2(profit),
+            max_drawdown_units: r2(maxDd),
+            avg_clv_pct: clvRows.length ? r2(clvRows.reduce((s, g) => s + g.clv_pct, 0) / clvRows.length) : null,
+            clv_n: clvRows.length,
+        };
+    };
+    const groupBy = (rows, keyFn) => {
+        const groups = {};
+        for (const g of rows) (groups[keyFn(g)] = groups[keyFn(g)] || []).push(g);
+        return Object.fromEntries(Object.entries(groups).map(([k, v]) => [k, metrics(v)]));
+    };
+    const buckets = [[40, 54], [55, 69], [70, 84], [85, 100]].map(([lo, hi]) => {
+        const rows = settled.filter(g => g.confidence_score >= lo && g.confidence_score <= hi);
+        const w = rows.filter(g => g.result === 'won').length;
+        return { range: `${lo}-${hi}`, n: rows.length,
+            predicted_pct: rows.length ? r2(rows.reduce((a, g) => a + g.confidence_score, 0) / rows.length) : null,
+            actual_pct: rows.length ? r2((w / rows.length) * 100) : null };
+    });
+    const calErr = buckets.filter(b => b.n > 0);
+    return {
+        note: 'Historical simulation from stored pick-time probabilities/prices. Not financial advice; past performance does not guarantee future results.',
+        best_pick: metrics(best),
+        all_lines: metrics(settled),
+        by_market: groupBy(best, g => g.market || 'OU'),
+        by_line: groupBy(best.filter(g => g.market !== 'BTTS'), g => String(g.line ?? DEFAULT_LINE)),
+        by_tier: groupBy(best, g => g.pick_tier || 'lean'),
+        calibration_error_pct: calErr.length
+            ? r2(calErr.reduce((s, b) => s + Math.abs(b.predicted_pct - b.actual_pct) * b.n, 0)
+                / calErr.reduce((s, b) => s + b.n, 0)) : null,
+    };
 }
 
 // GET /api/stats - accuracy dashboard
@@ -1026,6 +1397,8 @@ app.get('/api/stats', async (req, res) => {
                 fair_roi_proxy_pct: roi(fairProfit, fairN), fair_n: fairN,
             },
             calibration: buckets,
+            backtest: computeBacktest(all),
+            disclaimer: DISCLAIMER,
             total: all.length,
             totalResolved: wins + losses,
             wins,
@@ -1042,5 +1415,5 @@ app.get('/api/stats', async (req, res) => {
     }
 });
 
-app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks, xgLine, loadXgForm, summarizeOddsDirect, findOddsDirect, loadOddsDirect };
+app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks, xgLine, loadXgForm, summarizeOddsDirect, findOddsDirect, loadOddsDirect, modelProbabilities, computeTeamForm, leagueAverages, xgTeam, buildMatchModel, blendProbability, calibrateProbability, oddsSide, recordOddsHistory, updatePendingOdds, computeBacktest, DISCLAIMER };
 module.exports = app;

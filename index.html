@@ -116,7 +116,7 @@
                 </div>
 
                 <div class="bg-amber-50 border border-amber-200 text-amber-800 text-xs md:text-sm rounded-xl px-4 py-3 mb-4">
-                    <strong>Test project, not betting advice.</strong> One best pick per game. Model probability is an uncalibrated estimate; fair odds = 1 / probability. Edge is shown only where real book odds exist for that line.
+                    <strong>Educational test project. Not financial or betting advice.</strong> One best pick per game, from a blended model (weighted form + xG + market odds + AI, calibrated on past picks). Probabilities are estimates, not guarantees, and past performance does not predict future results. Fair odds = 1 / probability. Edge is shown only where real book odds exist. Never stake money you cannot afford to lose. 18+ where applicable.
                 </div>
                 <!-- Games Grid -->
                 <div id="games-container" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-6">
@@ -168,6 +168,17 @@
                             <th class="px-4 py-2">Confidence</th><th class="px-4 py-2">Picks</th>
                             <th class="px-4 py-2">Predicted</th><th class="px-4 py-2">Actual</th>
                         </tr></thead><tbody id="calibration-body"></tbody>
+                    </table></div>
+                </div>
+                <div class="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-slate-100 mb-6 md:mb-8">
+                    <h3 class="font-semibold mb-1 text-slate-700">Backtest (settled picks, historical simulation)</h3>
+                    <p class="text-xs text-slate-500 mb-4" id="backtest-note">Probability quality and flat-1-unit results at pick-time prices. Brier/log loss: lower is better. Past performance does not guarantee future results; not financial advice.</p>
+                    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-6" id="backtest-stats"></div>
+                    <div class="overflow-x-auto mt-5"><table class="w-full text-sm text-left">
+                        <thead class="text-xs text-slate-500 uppercase bg-slate-50"><tr>
+                            <th class="px-4 py-2">Segment</th><th class="px-4 py-2">Picks</th>
+                            <th class="px-4 py-2">Win rate</th><th class="px-4 py-2">Book ROI</th><th class="px-4 py-2">Brier</th>
+                        </tr></thead><tbody id="backtest-segments"></tbody>
                     </table></div>
                 </div>
                 <div class="bg-white p-4 md:p-6 rounded-xl shadow-sm border border-slate-100 mb-6 md:mb-8">
@@ -465,8 +476,24 @@
             return `<span class="text-xs px-2 py-1 rounded-full font-bold ${cls}">${t.toUpperCase()}</span>`;
         }
         function edgeText(p) {
-            if (p.book_odds) return `Book ${Number(p.book_odds).toFixed(2)} · edge ${p.edge_pct >= 0 ? '+' : ''}${p.edge_pct}%`;
-            return 'No book odds for this line';
+            const price = p.current_book_odds || p.book_odds;
+            if (!price) return 'No book odds for this line';
+            let txt = `Book ${Number(price).toFixed(2)} · edge ${p.edge_pct >= 0 ? '+' : ''}${p.edge_pct}%`;
+            if (p.odds_movement_pp != null && Math.abs(p.odds_movement_pp) >= 0.5) {
+                txt += ` · market ${p.odds_movement_pp > 0 ? '▲' : '▼'} ${Math.abs(p.odds_movement_pp)}pp`;
+            }
+            if (p.clv_pct != null) txt += ` · CLV ${p.clv_pct >= 0 ? '+' : ''}${p.clv_pct}%`;
+            return txt;
+        }
+        function signalsText(p) {
+            const sg = p.signals;
+            if (!sg) return '';
+            const parts = [`xG/form ${sg.lambda_home}-${sg.lambda_away} exp. goals`,
+                `stats ${sg.stats_probability}%`];
+            if (sg.market_probability != null) parts.push(`market ${sg.market_probability}%`);
+            parts.push(`AI ${sg.ai_probability}%`, `data quality ${Math.round((sg.data_quality || 0) * 100)}%`);
+            if (p.odds_movement_label) parts.push(p.odds_movement_label);
+            return parts.join(' · ');
         }
         function renderTopPicks() {
             const box = document.getElementById('top-picks');
@@ -654,13 +681,14 @@
                         </div>
                         <div>
                             <p class="text-xs text-slate-500 mb-0.5">Book odds</p>
-                            <p class="font-semibold text-slate-800">${sel.book_odds ? Number(sel.book_odds).toFixed(2) : 'No book odds'}</p>
+                            <p class="font-semibold text-slate-800">${(sel.current_book_odds || sel.book_odds) ? Number(sel.current_book_odds || sel.book_odds).toFixed(2) : 'No book odds'}</p>
                         </div>
                         <div>
                             <p class="text-xs text-slate-500 mb-0.5">Edge vs book</p>
                             <p class="font-semibold ${sel.edge_pct == null ? 'text-slate-500' : sel.edge_pct >= 0 ? 'text-emerald-600' : 'text-red-600'}">${sel.edge_pct == null ? 'n/a, no book odds' : (sel.edge_pct >= 0 ? '+' : '') + sel.edge_pct + '%'}</p>
                         </div>
                     </div>
+                    ${signalsText(sel) ? `<p class="text-xs text-slate-500 bg-white p-3 rounded-lg border border-slate-100 break-words">${signalsText(sel)}</p>` : ''}
                     <p class="text-sm text-slate-600 bg-white p-3 rounded-lg italic border border-slate-100 break-words">
                         <i data-lucide="bot" class="w-4 h-4 inline-block mr-1 text-slate-400"></i>
                         "${reasoning}"
@@ -861,6 +889,35 @@
                 calBody.innerHTML = stats.calibration.map(b => `<tr class="border-b border-slate-100 last:border-0">
                     <td class="px-4 py-2 font-medium">${b.range}%</td><td class="px-4 py-2">${b.n}</td>
                     <td class="px-4 py-2">${b.predicted_pct ?? '-'}%</td><td class="px-4 py-2 font-semibold">${b.actual_pct ?? '-'}%</td></tr>`).join('');
+            }
+
+            const bt = stats.backtest;
+            const btBox = document.getElementById('backtest-stats');
+            if (btBox && bt) {
+                const cell = (label, val, sub) => `<div class="rounded-lg border border-slate-100 p-4"><p class="text-sm text-slate-500 font-medium mb-1">${label}</p><h3 class="text-2xl font-bold text-blue-600">${val}</h3><p class="text-sm text-slate-500">${sub}</p></div>`;
+                const b = bt.best_pick || {};
+                btBox.innerHTML =
+                    cell('Best-pick backtest', `${b.wins ?? 0}-${b.losses ?? 0}`, `${b.win_rate_pct ?? '-'}% win rate`) +
+                    cell('Brier score', b.brier ?? '-', 'lower is better (0.25 = coin flip)') +
+                    cell('Log loss', b.log_loss ?? '-', 'lower is better') +
+                    cell('Calibration error', bt.calibration_error_pct == null ? '-' : bt.calibration_error_pct + 'pp', 'predicted vs actual gap') +
+                    cell('Book ROI (flat 1u)', b.book_roi_pct == null ? '-' : `${b.book_roi_pct >= 0 ? '+' : ''}${b.book_roi_pct}%`, `${b.book_n ?? 0} priced picks, ${b.profit_units ?? 0}u profit`) +
+                    cell('Max drawdown', `${b.max_drawdown_units ?? 0}u`, 'worst peak-to-trough, flat 1u') +
+                    cell('Avg CLV', b.avg_clv_pct == null ? '-' : `${b.avg_clv_pct >= 0 ? '+' : ''}${b.avg_clv_pct}%`, `${b.clv_n ?? 0} picks vs closing price`) +
+                    cell('All-lines Brier', bt.all_lines?.brier ?? '-', `${bt.all_lines?.n ?? 0} settled lines`);
+                const seg = document.getElementById('backtest-segments');
+                if (seg) {
+                    const rows = [];
+                    for (const [k, v] of Object.entries(bt.by_market || {})) rows.push([`Market ${k}`, v]);
+                    for (const [k, v] of Object.entries(bt.by_line || {})) rows.push([`O/U ${k}`, v]);
+                    for (const [k, v] of Object.entries(bt.by_tier || {})) rows.push([`Tier ${k}`, v]);
+                    seg.innerHTML = rows.map(([label, v]) => `<tr class="border-b border-slate-100 last:border-0">
+                        <td class="px-4 py-2 font-medium">${label}</td><td class="px-4 py-2">${v.n}</td>
+                        <td class="px-4 py-2">${v.win_rate_pct ?? '-'}%</td>
+                        <td class="px-4 py-2">${v.book_roi_pct == null ? '-' : (v.book_roi_pct >= 0 ? '+' : '') + v.book_roi_pct + '%'}</td>
+                        <td class="px-4 py-2">${v.brier ?? '-'}</td></tr>`).join('')
+                        || '<tr><td colspan="5" class="px-4 py-3 text-slate-500">No settled best picks yet.</td></tr>';
+                }
             }
 
             // Per-line accuracy (1.5 / 2.5 / 3.5), overall stats above stay unchanged.
