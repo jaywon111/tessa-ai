@@ -181,11 +181,15 @@ function buildMatchModel(match, finishedMatches, xgForm) {
     };
 }
 // Blend stats / market / AI probabilities for one side (all 0-1, same side).
-function blendProbability({ stats = null, market = null, ai = null, quality = 0.7 }) {
+function blendProbability({ stats = null, market = null, ai = null, bzzoiro = null, quality = 0.7 }) {
     const parts = [];
     if (stats != null) parts.push([stats, 0.45]);
     if (market != null) parts.push([market, 0.35]);
     if (ai != null) parts.push([ai, 0.2]);
+    // Bzzoiro's Dixon-Coles forecast is itself anchored to the market
+    // consensus, so it gets a modest weight: a cross-check, not a second
+    // full vote for the market. Weights renormalise when it is absent.
+    if (bzzoiro != null) parts.push([bzzoiro, 0.2]);
     if (!parts.length) return null;
     const wSum = parts.reduce((s, [, w]) => s + w, 0);
     let p = parts.reduce((s, [v, w]) => s + v * w, 0) / wSum;
@@ -651,7 +655,8 @@ function oddsLine(o) {
     const parts = Object.entries(o.totals || {}).sort(([a], [b]) => Number(a) - Number(b))
         .map(([line, t]) => `Over/Under ${line}: market implied P(over)=${t.implied_over_pct}% (P(under)=${t.implied_under_pct}%)`);
     if (o.btts) parts.push(`BTTS: market implied P(yes)=${o.btts.implied_yes_pct}% (P(no)=${o.btts.implied_no_pct}%)`);
-    const src = String(o.source || '').includes('oddsdirect') ? 'bet365 via OddsDirect' : 'UK books';
+    const src = String(o.source || '').includes('oddsdirect') ? 'bet365 via OddsDirect'
+        : String(o.source || '').includes('bzzoiro') ? 'multi-book consensus via Bzzoiro' : 'UK books';
     return `Bookmaker odds (${src}, vig removed): ${parts.join('; ')}.`;
 }
 
@@ -809,11 +814,12 @@ function recordOddsHistory(history, data) {
 }
 // Refresh latest odds + movement on pending future picks. Pick-time odds in
 // p.odds are never overwritten, so ROI/CLV backtests stay honest.
-function updatePendingOdds(picks, data, history) {
+function updatePendingOdds(picks, data, history, onlyMissing = false) {
     if (!data) return 0;
     let updated = 0;
     for (const p of picks) {
         if (p.result !== 'pending' || new Date(p.game_time).getTime() < Date.now()) continue;
+        if (onlyMissing && p.latest_odds) continue;
         const latest = findOddsDirect(p.home_team, p.away_team, p.game_time, data, 'scheduled');
         if (!latest) continue;
         const before = oddsSide(p.odds, p.market, p.line, p.pick);
@@ -833,6 +839,132 @@ function updatePendingOdds(picks, data, history) {
         updated++;
     }
     return updated;
+}
+
+
+// ---------- Bzzoiro consensus odds + forecast (free football tier) ----------
+// Live when BZZOIRO_API_KEY is set in Vercel env (Authorization: Token <key>).
+// Real jobs, not a figurehead:
+//  1. Consensus prices (many books averaged) cross-check the single-book
+//     bet365 price: the market probability fed to the blend is the average
+//     of both no-vig prices when both exist.
+//  2. When OddsDirect has no price for a fixture, Bzzoiro consensus fills
+//     it, so edge/verdict use a real price instead of confidence-only.
+//  3. Its Dixon-Coles forecast probabilities (over 1.5/2.5/3.5, BTTS,
+//     expected goals) join the blend as a fourth signal and are shown to
+//     the AI in the prompt table.
+//  4. Pending picks OddsDirect missed still get latest-odds/movement, and
+//     settled picks can take Bzzoiro's last pre-match consensus as closing.
+// Any failure degrades to the existing sources and never blocks a sync.
+const BZ_BASE = 'https://sports.bzzoiro.com/api/v2';
+const BZ_CACHE_PATH = 'tessa/bzzoiro-cache.json';
+const BZ_TTL_MS = 2 * 3600 * 1000; // forecasts recalc ~2h; odds refresh 15-30m near kickoff
+
+async function bz(path) {
+    const r = await fetch(`${BZ_BASE}${path}`, {
+        headers: { Authorization: `Token ${env('BZZOIRO_API_KEY')}` },
+        cache: 'no-store', signal: AbortSignal.timeout(20000),
+    });
+    if (!r.ok) throw new Error(`bzzoiro ${path} -> ${r.status}`);
+    return r.json();
+}
+const bzRows = j => (Array.isArray(j) ? j : (j.results || j.data || []));
+
+// Consensus decimal odds -> same totals/btts shape as OddsDirect, no-vig.
+function summarizeBzzoiroOdds(odds = {}) {
+    const totals = {};
+    for (const line of OU_LINES) {
+        const k = String(line).replace('.', '');
+        const over = odds[`over_${k}_goals`], under = odds[`under_${k}_goals`];
+        if (over > 1 && under > 1) {
+            const io = 1 / over, iu = 1 / under;
+            totals[String(line)] = {
+                implied_over_pct: Math.round(io / (io + iu) * 1000) / 10,
+                implied_under_pct: Math.round(iu / (io + iu) * 1000) / 10,
+                books: null, best_over: over, best_under: under,
+            };
+        }
+    }
+    let btts = null;
+    if (odds.btts_yes > 1 && odds.btts_no > 1) {
+        const iy = 1 / odds.btts_yes, ino = 1 / odds.btts_no;
+        btts = {
+            implied_yes_pct: Math.round(iy / (iy + ino) * 1000) / 10,
+            implied_no_pct: Math.round(ino / (iy + ino) * 1000) / 10,
+            books: null, best_yes: odds.btts_yes, best_no: odds.btts_no,
+        };
+    }
+    return { totals, btts };
+}
+
+// Forecast probabilities (0-100 in the API) -> 0-1 per market.
+function bzzoiroPrediction(markets = {}) {
+    const p01 = v => (v == null || !isFinite(v) ? null : clamp(v > 1 ? v / 100 : v, 0.01, 0.99));
+    const ou = markets.over_under || {};
+    const eg = markets.expected_goals || {};
+    return {
+        over: { '1.5': p01(ou.prob_over_15), '2.5': p01(ou.prob_over_25), '3.5': p01(ou.prob_over_35) },
+        btts_yes: p01(markets.btts?.prob_yes),
+        expected_home: eg.home ?? null, expected_away: eg.away ?? null,
+        expected_total: (eg.home != null && eg.away != null) ? r2(eg.home + eg.away) : null,
+    };
+}
+
+// Predictions in a kickoff window, each enriched with consensus odds.
+// Events are shaped like OddsDirect events so findOddsDirect/updatePendingOdds
+// work on them unchanged (fixture_id prefixed bz:).
+async function fetchBzzoiroEvents(fromIso, toIso) {
+    const q = `date_from=${encodeURIComponent(fromIso)}&date_to=${encodeURIComponent(toIso)}&limit=200`;
+    const preds = bzRows(await bz(`/predictions/?${q}`));
+    const events = [];
+    for (let i = 0; i < preds.length; i += 8) {
+        await Promise.all(preds.slice(i, i + 8).map(async pr => {
+            const ev = pr.event || {};
+            if (!ev.id || !ev.home_team || !ev.away_team) return;
+            let totals = {}, btts = null;
+            try {
+                const o = await bz(`/events/${ev.id}/odds/`);
+                ({ totals, btts } = summarizeBzzoiroOdds(o.odds || o));
+            } catch (e) { /* forecast alone still useful */ }
+            events.push({
+                league: ev.league_name || null, fixture_id: `bz:${ev.id}`,
+                home: ev.home_team, away: ev.away_team,
+                commence: ev.event_date, status: 'scheduled',
+                totals, btts, prediction: bzzoiroPrediction(pr.markets || {}),
+            });
+        }));
+    }
+    return { generated_at: new Date().toISOString(), source: 'bzzoiro-consensus', events };
+}
+
+async function loadBzzoiro(fromIso, toIso) {
+    if (!env('BZZOIRO_API_KEY')) return { data: null, note: 'bzzoiro key not set' };
+    try {
+        const cacheKey = `${fromIso.slice(0, 10)}|${toIso.slice(0, 10)}`;
+        const { blobs } = await list({ prefix: BZ_CACHE_PATH, limit: 1 });
+        const blob = blobs.find(b => b.pathname === BZ_CACHE_PATH);
+        if (blob) {
+            const cached = await (await fetch(blob.url, { cache: 'no-store' })).json();
+            if (cached.cache_key === cacheKey
+                && Date.now() - new Date(cached.generated_at).getTime() < BZ_TTL_MS) {
+                return { data: cached, note: 'bzzoiro consensus cache' };
+            }
+        }
+        const fresh = await fetchBzzoiroEvents(fromIso, toIso);
+        fresh.cache_key = cacheKey;
+        await put(BZ_CACHE_PATH, JSON.stringify(fresh), { access: 'public', addRandomSuffix: false, allowOverwrite: true, contentType: 'application/json', cacheControlMaxAge: 0 });
+        return { data: fresh, note: 'bzzoiro consensus live' };
+    } catch (e) {
+        return { data: null, note: `bzzoiro unavailable (${e.message})` };
+    }
+}
+
+function bzzoiroLine(ev) {
+    const pr = ev?.prediction;
+    if (!pr) return null;
+    const pct = p => (p == null ? 'n/a' : `${Math.round(p * 100)}%`);
+    return `Bzzoiro forecast (Dixon-Coles + market consensus): expected goals ${pr.expected_home ?? 'n/a'}-${pr.expected_away ?? 'n/a'}; `
+        + `P(over1.5)=${pct(pr.over['1.5'])}, P(over2.5)=${pct(pr.over['2.5'])}, P(over3.5)=${pct(pr.over['3.5'])}, P(BTTS yes)=${pct(pr.btts_yes)}`;
 }
 
 // ---------- PitchAPI xG (chance quality form) ----------
@@ -922,7 +1054,7 @@ function xgLine(name, form) {
 
 // GET /api/health - env presence booleans only, never values
 app.get('/api/health', (req, res) => {
-    const names = ['FOOTBALL_DATA_TOKEN', 'ODDS_API_KEY', 'ODDS_DIRECT_API_KEY', 'PITCHAPI_API_KEY', 'BLOB_READ_WRITE_TOKEN',
+    const names = ['FOOTBALL_DATA_TOKEN', 'ODDS_API_KEY', 'ODDS_DIRECT_API_KEY', 'PITCHAPI_API_KEY', 'BZZOIRO_API_KEY', 'BLOB_READ_WRITE_TOKEN',
         'AGENTROUTER_API_KEY', 'AGENTROUTER_MODEL', 'GROQ_API_KEY', 'OPENROUTER_API_KEY',
         'DEEPSEEK_API_KEY', 'GEMINI_API_KEY'];
     res.json({
@@ -981,11 +1113,15 @@ app.all('/api/sync', async (req, res) => {
             const { data: odOnly, note: odOnlyNote } = await loadOddsDirect(pendingCodes.length ? pendingCodes : LEAGUES);
             const hist = await loadBlobJson(ODDS_HISTORY_PATH, { fixtures: {} });
             const rec = recordOddsHistory(hist, odOnly);
-            const moved = updatePendingOdds(existing, odOnly, rec.history);
+            let moved = updatePendingOdds(existing, odOnly, rec.history);
+            // Bzzoiro fills latest odds/movement for pending picks bet365 missed.
+            const { data: bzOnly, note: bzOnlyNote } = await loadBzzoiro(
+                new Date().toISOString(), new Date(Date.now() + 8 * 86400000).toISOString());
+            moved += updatePendingOdds(existing, bzOnly, rec.history, true);
             if (rec.recorded) await saveBlobJson(ODDS_HISTORY_PATH, rec.history);
             if (moved) await savePicks(existing);
             return res.json({ success: true, processed: 0, added: 0, odds_movement_updated: moved,
-                odds_history_recorded: rec.recorded, odds_note: odOnlyNote,
+                odds_history_recorded: rec.recorded, odds_note: odOnlyNote, bzzoiro_note: bzOnlyNote,
                 message: 'no new upcoming games; odds movement refreshed' });
         }
 
@@ -1018,10 +1154,26 @@ app.all('/api/sync', async (req, res) => {
         }
         const { data: odData, note: odNote } = await loadOddsDirect(oddsCodes);
         oddsNotes.push(odNote);
-        const candOdds = candidates.map(m => findOddsDirect(m.homeTeam.name, m.awayTeam.name, m.utcDate, odData, 'scheduled') || findOdds(m, oddsCache));
+        const { data: bzData, note: bzNote } = await loadBzzoiro(
+            new Date(Date.now() - 86400000).toISOString(),
+            new Date(Date.now() + 8 * 86400000).toISOString());
+        oddsNotes.push(bzNote);
+        const candBz = candidates.map(m => {
+            const ev = (bzData?.events || []).find(e => sameTeam(e.home, m.homeTeam.name)
+                && sameTeam(e.away, m.awayTeam.name)
+                && Math.abs(new Date(e.commence).getTime() - new Date(m.utcDate).getTime()) < 6 * 3600 * 1000);
+            return ev || null;
+        });
+        const bzOddsFor = i => (candBz[i] && (Object.keys(candBz[i].totals || {}).length || candBz[i].btts))
+            ? { source: 'bzzoiro-consensus', fetched_at: bzData.generated_at, fixture_id: candBz[i].fixture_id, totals: candBz[i].totals, btts: candBz[i].btts }
+            : null;
+        // bet365 price stays primary (a real book); Bzzoiro consensus fills
+        // fixtures bet365 missed so edge uses a real price, not confidence-only.
+        const candOdds = candidates.map((m, i) => findOddsDirect(m.homeTeam.name, m.awayTeam.name, m.utcDate, odData, 'scheduled') || bzOddsFor(i) || findOdds(m, oddsCache));
         const oddsHist = await loadBlobJson(ODDS_HISTORY_PATH, { fixtures: {} });
         const histRec = recordOddsHistory(oddsHist, odData);
-        const movementUpdated = updatePendingOdds(existing, odData, histRec.history);
+        let movementUpdated = updatePendingOdds(existing, odData, histRec.history);
+        movementUpdated += updatePendingOdds(existing, bzData, histRec.history, true);
         if (histRec.recorded) await saveBlobJson(ODDS_HISTORY_PATH, histRec.history);
         const { form: xgForm, note: xgNote } = await loadXgForm([...new Set(candidates.map(m => m.competition.code))]);
         const xgMatched = candidates.filter(m => xgLine(m.homeTeam.name, xgForm) && xgLine(m.awayTeam.name, xgForm)).length;
@@ -1049,12 +1201,13 @@ app.all('/api/sync', async (req, res) => {
             const model = models[i];
             const xh = xgLine(m.homeTeam.name, xgForm), xa = xgLine(m.awayTeam.name, xgForm);
             const mp = model.probabilities;
-            return `#${i + 1} ${m.competition.code} ${m.homeTeam.name} vs ${m.awayTeam.name} (kickoff ${m.utcDate})\n  ${describe('HOME ' + m.homeTeam.name, model.home_form)}${xh ? `\n  HOME ${xh}` : ''}\n  ${describe('AWAY ' + m.awayTeam.name, model.away_form)}${xa ? `\n  AWAY ${xa}` : ''}\n  Stats model (form+xG Poisson): expected goals ${model.lambda_home}-${model.lambda_away} (total ${mp.projected_total}, league avg ${model.league_avg_total}); P(over1.5)=${pct(mp.over['1.5'])}, P(over2.5)=${pct(mp.over['2.5'])}, P(over3.5)=${pct(mp.over['3.5'])}, P(BTTS yes)=${pct(mp.btts_yes)}; data quality ${model.data_quality}\n  ${oddsLine(candOdds[i])}`;
+            const bzL = bzzoiroLine(candBz[i]);
+            return `#${i + 1} ${m.competition.code} ${m.homeTeam.name} vs ${m.awayTeam.name} (kickoff ${m.utcDate})\n  ${describe('HOME ' + m.homeTeam.name, model.home_form)}${xh ? `\n  HOME ${xh}` : ''}\n  ${describe('AWAY ' + m.awayTeam.name, model.away_form)}${xa ? `\n  AWAY ${xa}` : ''}\n  Stats model (form+xG Poisson): expected goals ${model.lambda_home}-${model.lambda_away} (total ${mp.projected_total}, league avg ${model.league_avg_total}); P(over1.5)=${pct(mp.over['1.5'])}, P(over2.5)=${pct(mp.over['2.5'])}, P(over3.5)=${pct(mp.over['3.5'])}, P(BTTS yes)=${pct(mp.btts_yes)}; data quality ${model.data_quality}${bzL ? `\n  ${bzL}` : ''}\n  ${oddsLine(candOdds[i])}`;
         }).join('\n');
 
         const prompt = `You are a football betting analyst. For each match, grade ALL THREE over/under lines separately: 1.5, 2.5 and 3.5 goals (full time). For each line, choose Over or Under and give your own confidence for THAT line. Lines can disagree (e.g. Over 1.5 with Under 3.5). Also give a BTTS (both teams to score) Yes or No pick for every match.
 
-Confidence (0-100) is your calibrated probability that that specific pick wins. Use 70+ only when the stats clearly agree. 55-69 is a moderate edge. 40-54 is a weak edge. Below 40 means no real edge. Samples are small (5-8 matches), so be conservative. Use the home-only and away-only splits when the match venue matters. xG lines, when given, measure chance quality created/conceded and are a cleaner strength signal than goals alone: a team scoring above its xG is likely to cool off, and one creating high xG without scoring is due goals. Weigh xG against goals form, do not double count them. Bookmaker odds, when given, are the market's own probability (vig removed) for each line: weigh them against form, lean toward the market unless the form edge is strong. The stats model line is a Poisson model from weighted form and xG; your confidence will be blended with it and the market afterwards, so give your honest independent probability, do not just copy the model or the market.
+Confidence (0-100) is your calibrated probability that that specific pick wins. Use 70+ only when the stats clearly agree. 55-69 is a moderate edge. 40-54 is a weak edge. Below 40 means no real edge. Samples are small (5-8 matches), so be conservative. Use the home-only and away-only splits when the match venue matters. xG lines, when given, measure chance quality created/conceded and are a cleaner strength signal than goals alone: a team scoring above its xG is likely to cool off, and one creating high xG without scoring is due goals. Weigh xG against goals form, do not double count them. Bookmaker odds, when given, are the market's own probability (vig removed) for each line: weigh them against form, lean toward the market unless the form edge is strong. The stats model line is a Poisson model from weighted form and xG; your confidence will be blended with it and the market afterwards, so give your honest independent probability, do not just copy the model or the market. The Bzzoiro forecast line, when given, is an external Dixon-Coles model anchored to the multi-book consensus: treat it as a cross-check on the stats model, not as independent of the market, and do not double count it with the odds.
 reasoning is REQUIRED for every line: one sentence citing the specific numbers behind that line's pick.
 
 Return ONLY a JSON array, one object per match, in order:
@@ -1100,9 +1253,17 @@ ${table}`;
                 const statsP = market === 'BTTS' ? model.probabilities.btts_yes
                     : model.probabilities.over[String(line)];
                 const marketSide = oddsSide(candOdds[i], market, line, positive);
-                const marketP = marketSide?.imp != null ? marketSide.imp / 100 : null;
+                const bookP = marketSide?.imp != null ? marketSide.imp / 100 : null;
+                // Consensus cross-check: average bet365 no-vig with Bzzoiro
+                // multi-book consensus no-vig when both quote the line.
+                const bzSide = oddsSide(bzOddsFor(i), market, line, positive);
+                const consensusP = bzSide?.imp != null ? bzSide.imp / 100 : null;
+                const marketP = (bookP != null && consensusP != null && candOdds[i]?.source !== 'bzzoiro-consensus')
+                    ? (bookP + consensusP) / 2 : (bookP ?? consensusP);
+                const bzPred = candBz[i]?.prediction;
+                const bzzoiroP = bzPred ? (market === 'BTTS' ? bzPred.btts_yes : bzPred.over[String(line)]) : null;
                 const aiP = v.pick === positive ? aiConf / 100 : 1 - aiConf / 100;
-                let blendedP = blendProbability({ stats: statsP, market: marketP, ai: aiP, quality: model.data_quality });
+                let blendedP = blendProbability({ stats: statsP, market: marketP, ai: aiP, bzzoiro: bzzoiroP, quality: model.data_quality });
                 blendedP = calibrateProbability(blendedP, settledHistory);
                 const pick = blendedP >= 0.5 ? positive : negative;
                 const chosenP = pick === positive ? blendedP : 1 - blendedP;
@@ -1113,6 +1274,9 @@ ${table}`;
                     league_avg_total: model.league_avg_total,
                     stats_probability: r2((pick === positive ? statsP : 1 - statsP) * 100),
                     market_probability: marketP == null ? null : r2((pick === positive ? marketP : 1 - marketP) * 100),
+                    consensus_probability: consensusP == null ? null : r2((pick === positive ? consensusP : 1 - consensusP) * 100),
+                    bzzoiro_probability: bzzoiroP == null ? null : r2((pick === positive ? bzzoiroP : 1 - bzzoiroP) * 100),
+                    bzzoiro_expected_total: bzPred?.expected_total ?? null,
                     ai_pick: v.pick, ai_confidence: aiConf,
                     ai_probability: r2((pick === positive ? aiP : 1 - aiP) * 100),
                     xg_weight: model.xg_weight, data_quality: model.data_quality,
@@ -1122,7 +1286,8 @@ ${table}`;
                     flipped_vs_ai: pick !== v.pick,
                 };
                 const modelNote = `Model: xG/form expected goals ${model.lambda_home}-${model.lambda_away}, `
-                    + `stats ${signals.stats_probability}%${signals.market_probability != null ? `, market ${signals.market_probability}%` : ''}, `
+                    + `stats ${signals.stats_probability}%${signals.market_probability != null ? `, market ${signals.market_probability}%` : ''}`
+                    + `${signals.bzzoiro_probability != null ? `, Bzzoiro ${signals.bzzoiro_probability}%` : ''}, `
                     + `AI ${signals.ai_probability}% -> blended ${r2(chosenP * 100)}%.`;
                 picks.push(normalizePick({
                     ...base,
@@ -1155,7 +1320,7 @@ ${table}`;
         });
 
         await savePicks(picks);
-        res.json({ success: true, candidates: candidates.length, added, skipped_invalid, lines: OU_LINES, ai: { provider: aiProvider, fallback_errors: aiErrors }, odds: { requests: oddsRequests, fetched: oddsFetched, matched: candOdds.filter(Boolean).length, notes: oddsNotes, movement_updated: movementUpdated, history_recorded: histRec.recorded }, xg: { matched: xgMatched, note: xgNote }, model: { type: 'poisson-form-xg-market-ai-blend', avg_data_quality: models.length ? r2(models.reduce((s2, m2) => s2 + m2.data_quality, 0) / models.length) : null }, disclaimer: DISCLAIMER });
+        res.json({ success: true, candidates: candidates.length, added, skipped_invalid, lines: OU_LINES, ai: { provider: aiProvider, fallback_errors: aiErrors }, odds: { requests: oddsRequests, fetched: oddsFetched, matched: candOdds.filter(Boolean).length, notes: oddsNotes, movement_updated: movementUpdated, history_recorded: histRec.recorded }, xg: { matched: xgMatched, note: xgNote }, bzzoiro: { matched: candBz.filter(Boolean).length, priced: candOdds.filter(o => o?.source === 'bzzoiro-consensus').length, note: bzNote }, model: { type: 'poisson-form-xg-market-ai-blend', avg_data_quality: models.length ? r2(models.reduce((s2, m2) => s2 + m2.data_quality, 0) / models.length) : null }, disclaimer: DISCLAIMER });
     } catch (err) {
         console.error('sync error', err);
         res.status(500).json({ error: err.message });
@@ -1179,6 +1344,11 @@ app.all('/api/update-results', async (req, res) => {
         // last pre-match prices. Live env or fresh snapshot, best effort.
         let closingData = null;
         try { closingData = (await loadOddsDirect(LEAGUES)).data; } catch (e) { closingData = null; }
+        let bzClosing = null;
+        try {
+            bzClosing = (await loadBzzoiro(new Date(Math.min(...dates) - 86400000).toISOString(),
+                new Date(Math.max(...dates) + 86400000).toISOString())).data;
+        } catch (e) { bzClosing = null; }
         let updated = 0;
         for (const p of pending) {
             const m = byId.get(p.api_id);
@@ -1186,7 +1356,8 @@ app.all('/api/update-results', async (req, res) => {
             const home = m.score.fullTime.home;
             const away = m.score.fullTime.away;
             const result = settle(p, home, away);
-            const closing = findOddsDirect(p.home_team, p.away_team, p.game_time, closingData, 'finished');
+            const closing = findOddsDirect(p.home_team, p.away_team, p.game_time, closingData, 'finished')
+                || findOddsDirect(p.home_team, p.away_team, p.game_time, bzClosing);
             if (closing) p.closing_odds = closing;
             Object.assign(p, {
                 actual_home: home,
@@ -1415,5 +1586,5 @@ app.get('/api/stats', async (req, res) => {
     }
 });
 
-app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks, xgLine, loadXgForm, summarizeOddsDirect, findOddsDirect, loadOddsDirect, modelProbabilities, computeTeamForm, leagueAverages, xgTeam, buildMatchModel, blendProbability, calibrateProbability, oddsSide, recordOddsHistory, updatePendingOdds, computeBacktest, DISCLAIMER };
+app._test = { parseAiJson, AI_PROVIDERS, askAI, tier, settle, enrichPick, markBestPicks, xgLine, loadXgForm, summarizeOddsDirect, findOddsDirect, loadOddsDirect, modelProbabilities, computeTeamForm, leagueAverages, xgTeam, buildMatchModel, blendProbability, calibrateProbability, oddsSide, recordOddsHistory, updatePendingOdds, computeBacktest, summarizeBzzoiroOdds, bzzoiroPrediction, bzzoiroLine, DISCLAIMER };
 module.exports = app;

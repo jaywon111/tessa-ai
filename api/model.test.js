@@ -118,3 +118,37 @@ test('backtest metrics: brier, roi, drawdown, clv', () => {
     assert.ok(bt.note.includes('Not financial advice'));
     assert.ok(t.DISCLAIMER.includes('not financial or betting advice'));
 });
+
+test('bzzoiro consensus odds summarise to no-vig totals/btts', () => {
+    const { totals, btts } = t.summarizeBzzoiroOdds({
+        over_15_goals: 1.25, under_15_goals: 3.6,
+        over_25_goals: 1.9, under_25_goals: 1.9,
+        over_35_goals: null, under_35_goals: 1.4,
+        btts_yes: 1.8, btts_no: 2.0,
+    });
+    assert.strictEqual(totals['2.5'].implied_over_pct, 50);
+    assert.ok(totals['1.5'].implied_over_pct > 70);
+    assert.strictEqual(totals['3.5'], undefined); // one-sided market dropped
+    assert.ok(btts.implied_yes_pct > 50 && btts.best_yes === 1.8);
+});
+
+test('bzzoiro prediction normalises 0-100 probs and expected goals', () => {
+    const pr = t.bzzoiroPrediction({
+        over_under: { prob_over_15: 87.5, prob_over_25: 72.8, prob_over_35: 53.1 },
+        btts: { prob_yes: 44.9 },
+        expected_goals: { home: 2.98, away: 0.82 },
+    });
+    assert.ok(Math.abs(pr.over['2.5'] - 0.728) < 1e-9);
+    assert.ok(Math.abs(pr.btts_yes - 0.449) < 1e-9);
+    assert.strictEqual(pr.expected_total, 3.8);
+    assert.ok(t.bzzoiroLine({ prediction: pr }).includes('P(over2.5)=73%'));
+});
+
+test('blend uses bzzoiro as a fourth signal, absent = old behaviour', () => {
+    const base = { stats: 0.6, market: 0.55, ai: 0.6, quality: 1 };
+    const without = t.blendProbability(base);
+    const withBz = t.blendProbability({ ...base, bzzoiro: 0.8 });
+    assert.ok(withBz > without);
+    const against = t.blendProbability({ ...base, bzzoiro: 0.3 });
+    assert.ok(against < without);
+});

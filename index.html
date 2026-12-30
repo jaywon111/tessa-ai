@@ -491,6 +491,7 @@
             const parts = [`xG/form ${sg.lambda_home}-${sg.lambda_away} exp. goals`,
                 `stats ${sg.stats_probability}%`];
             if (sg.market_probability != null) parts.push(`market ${sg.market_probability}%`);
+            if (sg.bzzoiro_probability != null) parts.push(`Bzzoiro ${sg.bzzoiro_probability}%`);
             parts.push(`AI ${sg.ai_probability}%`, `data quality ${Math.round((sg.data_quality || 0) * 100)}%`);
             if (p.odds_movement_label) parts.push(p.odds_movement_label);
             return parts.join(' · ');
